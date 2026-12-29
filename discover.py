@@ -1,4 +1,4 @@
-import os, re, json, sqlite3, urllib.parse
+import os, re, json, time, urllib.parse
 import requests
 from bs4 import BeautifulSoup
 import boto3
@@ -10,59 +10,56 @@ s.headers.update({"User-Agent": UA})
 
 print("Fetching:", START_URL)
 r = s.get(START_URL, timeout=30)
-print("Status:", r.status_code, "Length:", len(r.text))
 r.raise_for_status()
-
 soup = BeautifulSoup(r.text, "lxml")
-links = set()
+
+subject_links = set()
 for a in soup.find_all("a", href=True):
     href = urllib.parse.urljoin(START_URL, a["href"])
-    if "/classroom" in urllib.parse.urlparse(href).path:
-        links.add(href.split("#")[0])
+    path = urllib.parse.urlparse(href).path
+    if "/classroom/" in path and path.count("/") >= 2:
+        subject_links.add(href.split("#")[0])
 
-print("Found classroom links:", len(links))
+subject_links = sorted(subject_links)
+print("Subject links to check:", len(subject_links))
 
-conn = sqlite3.connect("discovered_links.sqlite")
-conn.execute("""
-CREATE TABLE IF NOT EXISTS discovered_links (
-    url TEXT PRIMARY KEY,
-    exam TEXT,
-    subject TEXT,
-    year INTEGER
-)
-""")
+jamb_links = {}
+all_deep_links = set()
 
-YEAR_RE = re.compile(r"(19[7-9]\d|20[0-2]\d)")
-EXAM_RE = re.compile(r"jamb|waec|neco|post.?utme", re.I)
-SUBJECTS = [
-    "english","mathematics","maths","biology","chemistry","physics",
-    "economics","government","literature","geography","agriculture",
-    "accounting","commerce","further-mathematics","crs","irs",
-    "history","french","arabic","hausa","igbo","yoruba","music",
-    "fine-art","technical-drawing","home-economics","food-and-nutrition",
-    "computer","data-processing","civic-education","current-affairs"
-]
+for i, subj_url in enumerate(subject_links[:130], 1):
+    try:
+        time.sleep(0.3)
+        resp = s.get(subj_url, timeout=20)
+        if resp.status_code != 200:
+            print(f"[{i}] {resp.status_code} {subj_url}")
+            continue
+        page = BeautifulSoup(resp.text, "lxml")
+        found_here = []
+        for a in page.find_all("a", href=True):
+            href = urllib.parse.urljoin(subj_url, a["href"]).split("#")[0]
+            low = href.lower()
+            path = urllib.parse.urlparse(href).path.lower()
+            if "/classroom/" not in path:
+                continue
+            if any(k in low for k in ["jamb", "past-question", "past_question", "utme", "exam"]):
+                if href not in all_deep_links:
+                    all_deep_links.add(href)
+                    found_here.append(href)
+                    jamb_links.setdefault(subj_url, []).append(href)
+        print(f"[{i}/{len(subject_links)}] {subj_url} -> found {len(found_here)}")
+    except Exception as e:
+        print(f"[{i}] ERR {e} {subj_url}")
 
-rows = []
-for u in sorted(links):
-    p = urllib.parse.urlparse(u).path.lower()
-    em = EXAM_RE.search(p)
-    ym = YEAR_RE.search(p)
-    subj = next((x for x in SUBJECTS if x in p), None)
-    rows.append((u, em.group(0).upper() if em else None, subj, int(ym.group(1)) if ym else None))
+print("\nTOTAL DEEP CANDIDATE LINKS:", len(all_deep_links))
+for u in sorted(all_deep_links)[:40]:
+    print(" ", u)
 
-conn.executemany("INSERT OR IGNORE INTO discovered_links VALUES (?,?,?,?)", rows)
-conn.commit()
-
-print("First 15 links:")
-for u, ex, sub, yr in rows[:15]:
-    print(" ", u, "|", ex, "|", sub, "|", yr)
-
-with open("discovery_summary.json", "w") as f:
+with open("deep_summary.json", "w") as f:
     json.dump({
-        "status_code": r.status_code,
-        "total_links": len(rows),
-        "sample": rows[:50]
+        "subjects_checked": len(subject_links),
+        "total_deep_links": len(all_deep_links),
+        "sample": sorted(all_deep_links)[:200],
+        "by_subject_sample": {k: v[:5] for k, v in list(jamb_links.items())[:15]}
     }, f, indent=2)
 
 s3 = boto3.client(
@@ -73,6 +70,5 @@ s3 = boto3.client(
     region_name="us-east-005"
 )
 bucket = os.environ["B2_BUCKET"]
-for fname in ["discovered_links.sqlite", "discovery_summary.json"]:
-    s3.upload_file(fname, bucket, fname)
-    print("Uploaded:", fname)
+s3.upload_file("deep_summary.json", bucket, "deep_summary.json")
+print("Uploaded: deep_summary.json")
