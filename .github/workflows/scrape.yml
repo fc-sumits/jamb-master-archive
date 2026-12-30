@@ -1,0 +1,85 @@
+name: Scrape JAMB archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      diagnostic:
+        description: "Diagnostic mode (no database changes)"
+        type: boolean
+        default: false
+      max_pages:
+        description: "Pages to fetch (start with 10)"
+        type: string
+        default: "10"
+      subjects:
+        description: "Subject slugs, comma-separated (empty = all)"
+        type: string
+        default: ""
+      export:
+        description: "Export CSV/JSON/coverage to B2 afterwards"
+        type: boolean
+        default: false
+      reparse_missing_answers:
+        description: "Re-fetch questions that have no answer"
+        type: boolean
+        default: false
+      retry_failed:
+        description: "Retry pages that failed 3 times"
+        type: boolean
+        default: false
+      refresh:
+        description: "Re-check listings for new questions"
+        type: boolean
+        default: false
+      diagnostic_urls:
+        description: "Diagnostic only: myschool.ng URLs, comma-separated"
+        type: string
+        default: ""
+  schedule:
+    # Every 2 hours. Does nothing until the repository variable ENABLE_SCHEDULE is "true".
+    - cron: "17 */2 * * *"
+  # No push trigger, so committing files never starts a scrape.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jamb-database        # never two writers of the same database
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    if: github.event_name != 'schedule' || vars.ENABLE_SCHEDULE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
+      B2_APP_KEY: ${{ secrets.B2_APP_KEY }}
+      B2_BUCKET: ${{ secrets.B2_BUCKET }}
+      B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install requests beautifulsoup4 lxml boto3 Pillow
+      - name: Scrape
+        run: python scraper.py
+        env:
+          DIAGNOSTIC_MODE: ${{ inputs.diagnostic && '1' || '0' }}
+          DIAGNOSTIC_URLS: ${{ inputs.diagnostic_urls }}
+          MAX_PAGES_PER_RUN: ${{ github.event_name == 'schedule' && '500' || inputs.max_pages }}
+          MAX_RUNTIME_MINUTES: "50"   # stops early, leaving time to upload
+          SUBJECTS: ${{ github.event_name == 'schedule' && vars.SCRAPE_SUBJECTS || inputs.subjects }}
+          PRIORITY_SUBJECTS: english-language,physics,chemistry,biology
+          REPARSE_MISSING_ANSWERS: ${{ inputs.reparse_missing_answers && '1' || '0' }}
+          RETRY_FAILED: ${{ inputs.retry_failed && '1' || '0' }}
+          REFRESH: ${{ inputs.refresh && '1' || '0' }}
+          SCRAPER_CONTACT: ${{ vars.SCRAPER_CONTACT }}
+      # Exports go to the private bucket, never to workflow artifacts:
+      # artifacts in a public repository can be downloaded by others.
+      - name: Export
+        if: ${{ inputs.export && !inputs.diagnostic }}
+        run: |
+          if [ -f jamb.sqlite ]; then python export.py --db jamb.sqlite --upload
+          else python export.py --upload; fi
