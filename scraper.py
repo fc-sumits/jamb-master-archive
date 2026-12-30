@@ -455,7 +455,7 @@ def clean_html(nodes, base_url: str) -> str:
 LETTERS = "ABCDE"
 PUNCT_MARKER = re.compile(r"^\(?\s*([A-Ea-e])\s*(?:\)|[.:](?=\s|$))\s*(.*)$", re.S)
 CORRECT_LETTER = re.compile(
-    r"correct\s+(?:option|answer)\s*(?:is|:|-|=)\s*[:\-]?\s*\(?([A-E])(?!\w)\)?(?=\s*(?:$|[.,;:()\n–-]))", re.I)
+    r"correct\s+(?:option|answer)\s*(?:is\s*)?[:=\-]?\s*\(?([A-E])(?!\w)\)?", re.I)
 # The site's own badge is a short stand-alone string; a comment saying "correct answer is b" is not.
 BADGE_STRING = re.compile(r"^\s*[\(\[]?\s*correct\s+(?:option|answer)\s*[\)\]]?\s*[:=-]?\s*(?:\(?[A-E]\)?)?\s*\.?\s*$", re.I)
 ANSWER_BADGE = re.compile(r"[\(\[]?\s*correct\s+(?:option|answer)\s*[\)\]]?:?|[✓✔]", re.I)
@@ -847,10 +847,22 @@ def find_answer(options: list[Option], block: Tag, marker) -> str | None:
         if o.el is None:
             continue
         chain = [o.el, *o.el.find_all(True)]
-        chain += [a for a in _ancestors(o.el.parent) if a.name == "li"]
-        if any(re.fullmatch(r"(?:is-)?correct(?:[-_](?:option|answer))?", c, re.I)
-               for el in chain for c in el.get("class", [])):
+        p = o.el.parent
+        while p is not None and p is not block:
+            chain.append(p)
+            p = p.parent
+        if any(
+            re.fullmatch(r"(?:is-)?correct(?:[-_](?:option|answer))?", c, re.I)
+            or re.search(r"DFFFEC|0C5132", c, re.I)
+            for el in chain for c in el.get("class", [])
+        ):
             marked.append(o.letter)
+            continue
+        row = o.el.parent
+        if row is not None and row is not block:
+            row_classes = " ".join(row.get("class", []))
+            if re.search(r"DFFFEC|0C5132", row_classes, re.I) or row.find("svg") is not None:
+                marked.append(o.letter)
     return marked[0] if len(marked) == 1 else None
 
 
@@ -919,16 +931,20 @@ def parse_detail(html: str, url: str) -> tuple[Question, Tag | None]:
 
     nodes = find_explanation(soup)
     if nodes:
-        text = BOILERPLATE.sub("", "\n".join(node_text(n) for n in nodes))
-        text = re.sub(r"\n{2,}", "\n", text).strip(" :\n")
-        text = re.sub(r"^(?:detailed )?(?:explanation|solution)\s*:?\s*\n?", "", text, flags=re.I)
-        if text:
-            question.explanation = text
-            question.explanation_html = BOILERPLATE.sub("", clean_html(nodes, url))
-            question.images += [u for u in image_urls(nodes, url) if u not in question.images]
-            if not question.answer and (match := CORRECT_LETTER.search(text)):
+        raw_text = BOILERPLATE.sub("", "\n".join(node_text(n) for n in nodes))
+        raw_text = re.sub(r"\n{2,}", "\n", raw_text).strip(" :\n")
+        raw_text = re.sub(r"^(?:detailed )?(?:explanation|solution)\s*:?\s*\n?", "", raw_text, flags=re.I)
+        if not question.answer:
+            if match := CORRECT_LETTER.search(raw_text):
                 letter = match.group(1).upper()
                 question.answer = letter if letter in question.options else None
+        cleaned_expl = re.sub(
+            r"^\s*correct\s+(?:option|answer)\s*[:=\-]?\s*\(?[a-e]\)?\s*\n?",
+            "", raw_text, flags=re.I).strip()
+        if cleaned_expl:
+            question.explanation = cleaned_expl
+            question.explanation_html = BOILERPLATE.sub("", clean_html(nodes, url))
+            question.images += [u for u in image_urls(nodes, url) if u not in question.images]
     return question, block
 
 
@@ -1313,7 +1329,7 @@ def diagnostic(cfg: Config, fetcher) -> int:
                   f"max page: {listing.max_page}")
             for q in listing.questions[:2]:
                 show(q)
-            if not listing.links or not listing.questions or not all(q.text for q in listing.questions):
+            if not listing.links or not listing.questions or not all(q.options for q in listing.questions):
                 ok = False
                 soup = BeautifulSoup(html, "lxml")
                 print("--- outline of listing page\n" + skeleton(soup.find("main") or soup.body or soup, 90))
