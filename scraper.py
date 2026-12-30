@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """JAMB past-question archiver for https://myschool.ng/classroom (personal archive).
+
 One run = download the SQLite database from B2, scrape a time-boxed batch,
 upload new images and the database. Every URL is tracked, so runs resume.
+
 Site layout this relies on (observed Dec 2026):
-/classroom                                        -> subject links
-/classroom/<subject>?exam_type=jamb&exam_year=Y   -> listing (&page=N)
-/classroom/<subject>/<id>                         -> one question; marks the "Correct Option"
+  /classroom                                        -> subject links
+  /classroom/<subject>?exam_type=jamb&exam_year=Y   -> listing (&page=N)
+  /classroom/<subject>/<id>                         -> one question: stem in <h1>, correct row
+                                                       in green, "Correct Option b" badge
+Listing pages have no question stems, so they are only used to find question links.
 The HTML selectors are heuristics. Run DIAGNOSTIC_MODE=1 first.
 """
 from __future__ import annotations
+
 import base64
 import copy
 import gzip
@@ -40,23 +45,31 @@ BASE = "https://myschool.ng"
 ROOT = f"{BASE}/classroom"
 SITE = "myschool.ng"
 DB_FILE = Path("jamb.sqlite")
-DB_KEY = "db/jamb.sqlite.gz"
+DB_KEY = "db/jamb.sqlite.gz"      # gzipped to save storage and download quota
 STATE_KEY = "db/state.json"
+PARSER_VERSION = 2   # raising this re-fetches every saved question once
+BROWSER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                 "Chrome/120.0.0.0 Safari/537.36")
 NOT_SUBJECTS = {"jamb-syllabus", "jamb-brochure", "syllabus", "brochure", "video-lessons",
                 "topic-videos", "novels", "exam", "search", "bookmarks", "questions"}
 JAMB_EXAMS = {"jamb", "utme"}
+
 log = logging.getLogger("jamb")
+
 
 # ---------------------------------------------------------------- configuration
 def _int(name: str, default: int) -> int:
     value = os.getenv(name, "").strip()
     return int(value) if value else default
 
+
 def _flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
+
 def _list(name: str) -> list[str]:
     return [s.strip().lower() for s in os.getenv(name, "").split(",") if s.strip()]
+
 
 @dataclass
 class Config:
@@ -76,49 +89,61 @@ class Config:
     refresh: bool = field(default_factory=lambda: _flag("REFRESH"))
     retry_failed: bool = field(default_factory=lambda: _flag("RETRY_FAILED"))
     reparse_missing: bool = field(default_factory=lambda: _flag("REPARSE_MISSING_ANSWERS"))
-    contact: str = field(default_factory=lambda: os.getenv("SCRAPER_CONTACT", "").strip() or "<set SCRAPER_CONTACT>")
 
     @property
     def user_agent(self) -> str:
-        return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        return os.getenv("USER_AGENT", "").strip() or BROWSER_AGENT
 
     def fingerprint(self) -> str:
-        return f"{sorted(self.subjects)}|{self.year_from}-{self.year_to}"
+        return f"v{PARSER_VERSION}|{sorted(self.subjects)}|{self.year_from}-{self.year_to}"
+
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
+
 # ---------------------------------------------------------------- storage
 class LocalStore:
+    """Folder-backed store for testing without B2 (STORAGE_BACKEND=local)."""
+
     def __init__(self, root: str = "local_store"):
         self.root = Path(root)
+
     def get(self, key: str, dest: Path) -> bool:
         if not (self.root / key).exists():
             return False
         shutil.copy(self.root / key, dest)
         return True
+
     def put_bytes(self, key: str, data: bytes, content_type: str) -> None:
         path = self.root / key
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+
     def put_file(self, key: str, src: Path, content_type: str) -> None:
         self.put_bytes(key, src.read_bytes(), content_type)
+
     def exists(self, key: str) -> bool:
         return (self.root / key).exists()
+
     def prune_versions(self, key: str, keep: int) -> None:
         pass
 
+
 class B2Store:
+    """Backblaze B2 through its S3-compatible API. All settings come from env vars."""
+
     def __init__(self):
         import boto3
         from botocore.config import Config as BotoConfig
+
         missing = [n for n in ("B2_KEY_ID", "B2_APP_KEY", "B2_BUCKET", "B2_ENDPOINT") if not os.getenv(n)]
         if missing:
             raise SystemExit(f"Missing environment variables: {', '.join(missing)}")
         endpoint = os.environ["B2_ENDPOINT"].strip()
         region = re.search(r"s3\.([a-z0-9-]+)\.backblazeb2", endpoint)
         options = {"retries": {"max_attempts": 5, "mode": "standard"}}
-        try:
+        try:  # newer boto3 adds checksum headers that some S3 clones reject
             boto_cfg = BotoConfig(request_checksum_calculation="when_required",
                                   response_checksum_validation="when_required", **options)
         except TypeError:
@@ -141,7 +166,7 @@ class B2Store:
         except ClientError as exc:
             if self._is_missing(exc):
                 return False
-            raise
+            raise  # never treat an auth/network error as "no database yet"
 
     def exists(self, key: str) -> bool:
         from botocore.exceptions import ClientError
@@ -160,21 +185,25 @@ class B2Store:
         self.client.upload_file(str(src), self.bucket, key, ExtraArgs={"ContentType": content_type})
 
     def prune_versions(self, key: str, keep: int) -> None:
+        """B2 keeps every overwritten version by default; delete all but the newest few."""
         try:
             resp = self.client.list_object_versions(Bucket=self.bucket, Prefix=key)
             versions = sorted((v for v in resp.get("Versions", []) if v["Key"] == key),
                               key=lambda v: v["LastModified"], reverse=True)
             for old in versions[max(keep, 1):]:
                 self.client.delete_object(Bucket=self.bucket, Key=key, VersionId=old["VersionId"])
-        except Exception as exc:
+        except Exception as exc:  # not fatal, but storage will grow
             log.warning("Could not prune old versions of %s: %s", key, exc)
+
 
 def make_store():
     if os.getenv("STORAGE_BACKEND", "b2").lower() == "local":
         return LocalStore(os.getenv("LOCAL_STORE_DIR", "local_store"))
     return B2Store()
 
+
 def fetch_database(store, dest: Path = DB_FILE) -> bool:
+    """Download and unpack the database. False means none exists yet."""
     packed = dest.with_suffix(".sqlite.gz")
     if not store.get(DB_KEY, packed):
         return False
@@ -182,6 +211,7 @@ def fetch_database(store, dest: Path = DB_FILE) -> bool:
         shutil.copyfileobj(src, out)
     packed.unlink()
     return True
+
 
 def save_database(store, conn: sqlite3.Connection, keep: int, path: Path = DB_FILE) -> None:
     conn.commit()
@@ -196,45 +226,45 @@ def save_database(store, conn: sqlite3.Connection, keep: int, path: Path = DB_FI
     packed.unlink()
     store.prune_versions(DB_KEY, keep)
 
+
 # ---------------------------------------------------------------- database
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS discovered_links(
-    id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, parent_url TEXT,
-    link_type TEXT NOT NULL DEFAULT 'unknown', exam TEXT, subject TEXT, year INTEGER,
-    status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT, discovered_at TEXT NOT NULL, processed_at TEXT,
-    priority INTEGER NOT NULL DEFAULT 100000);
+  id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, parent_url TEXT,
+  link_type TEXT NOT NULL DEFAULT 'unknown', exam TEXT, subject TEXT, year INTEGER,
+  status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT, discovered_at TEXT NOT NULL, processed_at TEXT,
+  priority INTEGER NOT NULL DEFAULT 100000);
 CREATE INDEX IF NOT EXISTS ix_links_queue ON discovered_links(status, link_type, priority, id);
-
 CREATE TABLE IF NOT EXISTS questions(
-    id INTEGER PRIMARY KEY, source_url TEXT NOT NULL UNIQUE, source_site TEXT NOT NULL,
-    exam TEXT, subject TEXT, year INTEGER, question_number INTEGER,
-    question_text TEXT, question_html_cleaned TEXT, context_text TEXT,
-    option_a TEXT, option_b TEXT, option_c TEXT, option_d TEXT, option_e TEXT,
-    correct_answer TEXT, explanation TEXT, explanation_html_cleaned TEXT,
-    image_keys TEXT NOT NULL DEFAULT '[]', content_hash TEXT, duplicate_group_hash TEXT,
-    canonical_question_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  id INTEGER PRIMARY KEY, source_url TEXT NOT NULL UNIQUE, source_site TEXT NOT NULL,
+  exam TEXT, subject TEXT, year INTEGER, question_number INTEGER,
+  question_text TEXT, question_html_cleaned TEXT, context_text TEXT,
+  option_a TEXT, option_b TEXT, option_c TEXT, option_d TEXT, option_e TEXT,
+  correct_answer TEXT, explanation TEXT, explanation_html_cleaned TEXT,
+  image_keys TEXT NOT NULL DEFAULT '[]', content_hash TEXT, duplicate_group_hash TEXT,
+  canonical_question_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_q_dup ON questions(duplicate_group_hash);
 CREATE INDEX IF NOT EXISTS ix_q_subject ON questions(subject, year);
-
 CREATE TABLE IF NOT EXISTS images(
-    id INTEGER PRIMARY KEY, question_id INTEGER REFERENCES questions(id), sha256 TEXT NOT NULL,
-    original_url TEXT NOT NULL, b2_key TEXT NOT NULL, width INTEGER, height INTEGER,
-    bytes INTEGER, mime_type TEXT, created_at TEXT NOT NULL,
-    UNIQUE(question_id, original_url));
+  id INTEGER PRIMARY KEY, question_id INTEGER REFERENCES questions(id), sha256 TEXT NOT NULL,
+  original_url TEXT NOT NULL, b2_key TEXT NOT NULL, width INTEGER, height INTEGER,
+  bytes INTEGER, mime_type TEXT, created_at TEXT NOT NULL,
+  UNIQUE(question_id, original_url));
 CREATE INDEX IF NOT EXISTS ix_img_url ON images(original_url);
-
 CREATE TABLE IF NOT EXISTS run_log(
-    run_id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT, pages_processed INTEGER DEFAULT 0,
-    questions_added INTEGER DEFAULT 0, images_uploaded INTEGER DEFAULT 0,
-    errors INTEGER DEFAULT 0, notes TEXT);
+  run_id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT, pages_processed INTEGER DEFAULT 0,
+  questions_added INTEGER DEFAULT 0, images_uploaded INTEGER DEFAULT 0,
+  errors INTEGER DEFAULT 0, notes TEXT);
 """
+
 
 def open_db(path: Path = DB_FILE) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
     return conn
+
 
 def add_link(conn, url, link_type, parent=None, subject=None, year=None,
              priority=100000, status="pending") -> None:
@@ -243,13 +273,18 @@ def add_link(conn, url, link_type, parent=None, subject=None, year=None,
         "discovered_at,priority) VALUES(?,?,?,?,?,?,?,?,?)",
         (url, parent, link_type, "JAMB", subject, year, status, now(), priority))
 
+
 # ---------------------------------------------------------------- polite HTTP
 class FetchError(Exception):
     def __init__(self, message: str, permanent: bool = False, blocked: bool = False):
         super().__init__(message)
         self.permanent, self.blocked = permanent, blocked
 
+
 class Robots:
+    """Longest-match robots.txt rules. urllib.robotparser uses first-match, which would
+    ignore MySchool's 'Disallow' because 'Allow: /' is listed before it."""
+
     def __init__(self, text: str, agent: str = "jamb-archive-research"):
         groups: dict[str, list[tuple[bool, str]]] = {}
         agents, in_rules = [], False
@@ -278,11 +313,15 @@ class Robots:
                 best = (len(pattern), allow)
         return best[1]
 
+
 def on_site(url: str) -> bool:
     host = (urlsplit(url).hostname or "").lower()
     return host == SITE or host.endswith("." + SITE)
 
+
 class Fetcher:
+    """Single-threaded client: 1.5-2 s between requests, 3 attempts on 429/5xx."""
+
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.session = requests.Session()
@@ -337,16 +376,20 @@ class Fetcher:
                 time.sleep(max(retry_after, 5 * attempt ** 2))
         raise FetchError(f"{error} after 3 attempts", blocked=error == "HTTP 429")
 
+
 # ---------------------------------------------------------------- HTML to text
 BLOCKS = {"p", "div", "li", "ul", "ol", "table", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
           "blockquote", "section", "article", "header", "footer", "pre"}
 
+
 def node_text(node) -> str:
+    """Readable text that keeps exponents (x^2) and does not split H<sub>2</sub>O."""
     out: list[str] = []
+
     def walk(n):
         if isinstance(n, NavigableString):
             math = n.parent is not None and n.parent.name == "script"
-            if math or not isinstance(n, PreformattedString):
+            if math or not isinstance(n, PreformattedString):  # skip comments/doctype
                 out.append(re.sub(r"\s+", " ", str(n)))
             return
         if n.name == "script":
@@ -359,26 +402,30 @@ def node_text(node) -> str:
             out.append("\n")
             return
         if n.name == "img":
-            out.append("[image]")
+            out.append(" [image] ")
             return
         if n.name == "sup":
             inner = n.get_text(strip=True)
             if inner and inner.lower() not in ("st", "nd", "rd", "th"):
                 out.append(f"^{inner}" if inner.isalnum() else f"^({inner})")
-            return
+                return
         edge = "\n" if n.name in BLOCKS else (" " if n.name in ("td", "th") else "")
         out.append(edge)
         for child in n.children:
             walk(child)
         out.append(edge)
+
     walk(node)
-    text = re.sub(r"[\t\xa0]+", " ", "".join(out))
+    text = re.sub(r"[ \t\xa0]+", " ", "".join(out))
     return re.sub(r" ?\n[\n ]*", "\n", text).strip()
+
 
 KEEP_TAGS = {"p", "br", "sub", "sup", "em", "strong", "b", "i", "u", "ul", "ol", "li", "table",
              "thead", "tbody", "tr", "td", "th", "img", "div", "pre", "blockquote", "script"}
 
+
 def clean_html(nodes, base_url: str) -> str:
+    """Keep formatting and images only: no classes, styles, scripts or forms."""
     soup = BeautifulSoup("".join(str(n) for n in nodes), "lxml")
     for tag in soup.find_all(["style", "noscript", "button", "form", "iframe", "input",
                               "textarea", "select", "script"]):
@@ -402,19 +449,25 @@ def clean_html(nodes, base_url: str) -> str:
     body = soup.body
     if body is None:
         return ""
-    for tag in reversed(body.find_all(["div", "p", "ul", "ol", "li"])):
+    for tag in reversed(body.find_all(["div", "p", "ul", "ol", "li"])):  # empty wrappers
         if not tag.get_text(strip=True) and not tag.find(["img", "script", "br"]):
             tag.decompose()
     return body.decode_contents().strip()
+
 
 # ---------------------------------------------------------------- option detection
 LETTERS = "ABCDE"
 PUNCT_MARKER = re.compile(r"^\(?\s*([A-Ea-e])\s*(?:\)|[.:](?=\s|$))\s*(.*)$", re.S)
 CORRECT_LETTER = re.compile(
-    r"correct\s+(?:option|answer)\s*(?:is\s*)?[:=\-]?\s*\(?([A-E])(?!\w)\)?", re.I)
-BADGE_STRING = re.compile(
-    r"^\s*[\(\[]?\s*correct\s+(?:option|answer)\s*[\)\]]?\s*[:=-]?\s*(?:\(?[A-E]\)?)?\s*\.?\s*$", re.I)
+    r"correct\s+(?:option|answer)\s*(?:is|:|-|=)\s*[:\-]?\s*\(?([A-E])(?!\w)\)?(?=\s*(?:$|[.,;:()\n–-]))", re.I)
+GREEN_CLASS = re.compile(r"^!?(?:bg-\[#DFFFEC\]|border-\[#0C5132\])$", re.I)
+BADGE_LETTER = re.compile(  # used with fullmatch: "Correct Option b", "Correct Answer: B"
+    r"\s*[\(\[]?\s*correct\s+(?:option|answer)\s*(?:is\b)?\s*[\)\]]?\s*[:=-]?\s*\(?([A-E])\)?\s*[\)\]]?\.?\s*", re.I)
+PAGE_TITLE = re.compile(r"past questions?|^myschool", re.I)
+# The site's own badge is a short stand-alone string; a comment saying "correct answer is b" is not.
+BADGE_STRING = re.compile(r"^\s*[\(\[]?\s*correct\s+(?:option|answer)\s*[\)\]]?\s*[:=-]?\s*(?:\(?[A-E]\)?)?\s*\.?\s*$", re.I)
 ANSWER_BADGE = re.compile(r"[\(\[]?\s*correct\s+(?:option|answer)\s*[\)\]]?:?|[✓✔]", re.I)
+
 
 @dataclass
 class Option:
@@ -422,8 +475,10 @@ class Option:
     text: str
     el: Tag | None = None
 
+
 def _option_text(raw: str) -> str:
-    return ANSWER_BADGE.sub("", raw).strip("\n-–—")
+    return ANSWER_BADGE.sub("", raw).strip(" \n-–—")
+
 
 def _punct_options(root: Tag) -> list[Option]:
     found: list[Option] = []
@@ -434,6 +489,7 @@ def _punct_options(root: Tag) -> list[Option]:
         match = PUNCT_MARKER.match(node_text(el))
         if not match or match.group(1).upper() != want:
             continue
+        # A wrapper also "starts with a)"; prefer the deeper element that holds the content.
         deeper = (PUNCT_MARKER.match(node_text(c)) for c in el.find_all(True) if c.name != "img")
         if any(m and m.group(1).upper() == want and m.group(2).strip() for m in deeper):
             continue
@@ -448,7 +504,9 @@ def _punct_options(root: Tag) -> list[Option]:
             found.append(Option(want, text, node))
     return found
 
+
 def _list_options(root: Tag) -> list[Option]:
+    """<ol type="a"> style lists where the letters are not in the text."""
     lists = ([root] if root.name in ("ul", "ol") else []) + root.find_all(["ul", "ol"])
     for lst in lists:
         classes = " ".join(lst.get("class", []))
@@ -458,8 +516,9 @@ def _list_options(root: Tag) -> list[Option]:
         if not 2 <= len(items) <= 5:
             continue
         if all(li.find("a", href=True) and node_text(li) == node_text(li.find("a")) for li in items):
-            continue
+            continue  # a menu, not options
         texts = [node_text(li) for li in items]
+        # Strip a bare leading letter only if EVERY item has its own; "a parasite" must keep its "a".
         lettered = all(re.match(rf"{c}\s+\S", t, re.I) for c, t in zip(LETTERS, texts))
         options = []
         for letter, li, text in zip(LETTERS, items, texts):
@@ -473,7 +532,9 @@ def _list_options(root: Tag) -> list[Option]:
             return options
     return []
 
+
 def _bare_options(root: Tag) -> list[Option]:
+    """Layouts with the letter alone in its own element: <span>A</span><div>text</div>."""
     found: list[Option] = []
     for el in root.find_all(["span", "strong", "b", "div", "td", "p"]):
         if len(found) == 5:
@@ -483,18 +544,20 @@ def _bare_options(root: Tag) -> list[Option]:
             continue
         node = el.parent
         while node is not None and node is not root:
-            rest = node_text(node)[1:].lstrip(".)\n")
+            rest = node_text(node)[1:].lstrip(".) \n")
             if rest or node.find("img"):
                 break
             node = node.parent
         if node is None or node is root:
             continue
-        text = _option_text(node_text(node)[1:].lstrip(".)\n"))
+        text = _option_text(node_text(node)[1:].lstrip(".) \n"))
         if text:
             found.append(Option(want, text, node))
     return found
 
+
 def _line_options(root: Tag) -> list[Option]:
+    """Options separated only by <br> inside one element."""
     lines = node_text(root).split("\n")
     found: list[Option] = []
     for i, line in enumerate(lines):
@@ -505,6 +568,7 @@ def _line_options(root: Tag) -> list[Option]:
                 found.append(Option(LETTERS[len(found)], text))
     return found
 
+
 def find_options(root: Tag) -> list[Option]:
     for strategy in (_punct_options, _list_options, _bare_options, _line_options):
         options = strategy(root)
@@ -512,11 +576,13 @@ def find_options(root: Tag) -> list[Option]:
             return options
     return []
 
+
 # ---------------------------------------------------------------- question parsing
 EXAM_WORDS = r"post[\s-]?utme|jamb|utme|waec|neco|nabteb|gce"
-LABEL = re.compile(rf"^(?:question\s*\d+\s*)?(?:[\w&()]{0,40}[,\|:–-]\s*)?({EXAM_WORDS})\s*((?:19|20)\d{2})$", re.I)
+LABEL = re.compile(rf"^(?:question\s*\d+\s*)?(?:[\w &()]{{0,40}}[,|:–-]\s*)?({EXAM_WORDS})\s*((?:19|20)\d{{2}})$", re.I)
 DETAIL_PATH = re.compile(r"^/classroom/([a-z0-9-]+)/(\d+)/?$", re.I)
-CHROME_TEXT = re.compile(r"view(?:explanation|answer).*|explanation\s*&\s*discuss.*|report(?:an)?(?:error|question).*|share|bookmark", re.I)
+CHROME_TEXT = re.compile(r"view (?:explanation|answer).*|explanation\s*&\s*discuss.*|report (?:an )?(?:error|question).*|share|bookmark|go back|(?:next|previous) question", re.I)
+
 
 @dataclass
 class Question:
@@ -533,13 +599,16 @@ class Question:
     explanation_html: str = ""
     images: list[str] = field(default_factory=list)
 
+
 def find_label(root: Tag):
+    """Return (exam, year, element) for a short 'jamb 1978' style label."""
     for el in root.find_all(True):
         text = node_text(el).replace("\n", " ")
         if len(text) <= 70 and (match := LABEL.match(text)):
             exam = "post-utme" if "post" in text.lower() else match.group(1).lower()
             return exam, int(match.group(2)), el
     return None
+
 
 def image_urls(nodes, base_url: str) -> list[str]:
     urls: list[str] = []
@@ -552,26 +621,33 @@ def image_urls(nodes, base_url: str) -> list[str]:
                 continue
             full = src if src.startswith("data:") else urljoin(base_url, src)
             if not full.startswith("data:") and re.search(
-                r"/storage/members/|avatar|logo|/(?:icons?|emojis?|ads?|banners?)/", full, re.I):
+                    r"/storage/members/|avatar|logo|/(?:icons?|emojis?|ads?|banners?)/", full, re.I):
                 continue
             if full not in urls:
                 urls.append(full)
     return urls
 
+
 def image_urls_allowed(urls: list[str]) -> list[str]:
     return [u for u in urls if not re.search(r"/storage/members/|avatar|logo|/(?:icons?|emojis?|ads?|banners?)/", u, re.I)]
+
 
 def _ancestors(el: Tag):
     while el is not None:
         yield el
         el = el.parent
 
+
 def _inside(node: Tag, container: Tag) -> bool:
+    """node is container or one of its descendants (identity, not bs4 equality)."""
     return any(a is container for a in _ancestors(node))
 
-def split_stem(card: Tag, options: list[Option], trim_header: bool = False) -> tuple[Tag, int | None]:
+
+def split_stem(card: Tag, options: list[Option]) -> tuple[Tag, int | None]:
+    """Copy of the card holding only what precedes the options, plus the question number."""
     first, lines_only = options[0].el, options[0].el is None
     if first is not None:
+        # climb to the child of the options' common parent, so wrappers and badges go too
         common = next(a for a in _ancestors(first.parent)
                       if all(o.el is None or _inside(o.el, a) for o in options))
         while first.parent is not common and first is not card:
@@ -580,16 +656,17 @@ def split_stem(card: Tag, options: list[Option], trim_header: bool = False) -> t
     clone = copy.copy(card)
     if first is not None:
         del first["data-first"]
-    node = clone if clone.get("data-first") else clone.find(attrs={"data-first": "1"})
-    if node is clone:
-        clone.clear()
-    else:
-        target = node
-        while node is not clone:
-            for sibling in list(node.next_siblings):
-                sibling.extract()
-            node = node.parent
-        target.extract()
+        node = clone if clone.get("data-first") else clone.find(attrs={"data-first": "1"})
+        if node is clone:
+            clone.clear()
+        else:
+            target = node
+            while node is not clone:
+                for sibling in list(node.next_siblings):
+                    sibling.extract()
+                node = node.parent
+            target.extract()
+
     number = None
     if match := re.search(r"\bquestion\s*(\d{1,4})\b", node_text(clone), re.I):
         number = int(match.group(1))
@@ -601,32 +678,15 @@ def split_stem(card: Tag, options: list[Option], trim_header: bool = False) -> t
         if el.name in ("button", "form") or (el.name == "a" and DETAIL_PATH.match(urlsplit(el.get("href", "")).path)):
             doomed.append(el)
         elif text and not el.find("img") and (
-            (LABEL.match(text) and not trim_header) or CHROME_TEXT.fullmatch(text) or BADGE_STRING.match(text)
-            or re.fullmatch(r"question\s*\d+[.:)]?", text, re.I)):
+                LABEL.match(text) or CHROME_TEXT.fullmatch(text) or BADGE_STRING.match(text) or re.fullmatch(r"question\s*\d+[.:)]?", text, re.I)):
             doomed.append(el)
         elif number is None and (re.fullmatch(r"\d{1,3}[.)]", text) or (
-            re.fullmatch(r"\d{1,3}", text) and node_text(clone).split("\n")[0] == text)):
+                re.fullmatch(r"\d{1,3}", text) and node_text(clone).split("\n")[0] == text)):
             number = int(text.rstrip(".)"))
             doomed.append(el)
     for el in doomed:
         el.extract()
-    if trim_header:
-        labels = [el for el in clone.find_all(True) if LABEL.match(node_text(el).replace("\n", " "))]
-        anchor = labels[-1] if labels else None
-        if anchor is not None:
-            node, after = anchor, False
-            while node is not clone:
-                after |= any(node_text(s) if isinstance(s, Tag) else str(s).strip() for s in node.next_siblings)
-                node = node.parent
-            if after:
-                node = anchor
-                while node is not clone:
-                    for sibling in list(node.previous_siblings):
-                        sibling.extract()
-                    node = node.parent
-        for el in labels:
-            el.extract()
-    if lines_only:
+    if lines_only:  # cut the text at the first option line
         lines = node_text(clone).split("\n")
         cut = next((i for i, line in enumerate(lines)
                     if (m := PUNCT_MARKER.match(line)) and m.group(1).upper() == "A"), len(lines))
@@ -637,31 +697,34 @@ def split_stem(card: Tag, options: list[Option], trim_header: bool = False) -> t
             clone.append(line)
     return clone, number
 
-def fill_question(question: Question, card: Tag, options: list[Option], base_url: str,
-                  trim_header: bool = False) -> bool:
-    stem, number = split_stem(card, options, trim_header)
-    question.number = number or question.number
-    context = stem.find_all(class_=re.compile(r"passage|instruction|comprehension", re.I))
-    question.context = "\n".join(node_text(c) for c in context)
-    for element in context:
-        element.extract()
-    question.text = node_text(stem)
-    question.html = clean_html(stem.contents, base_url)
+
+def option_texts(question: Question, options: list[Option], base_url: str) -> None:
+    """Set options; a picture option keeps the link to its own image."""
     question.options = {}
-    question.images = image_urls([stem, *context], base_url)
     for o in options:
         pictures = image_urls([o.el], base_url) if o.el is not None else []
-        tags = "".join(f"[image:{u}]" for u in pictures)
-        question.options[o.letter] = f"{o.text.replace('[image]', '').strip()}{tags}".strip() or "[image]"
+        tags = " ".join(f"[image: {u}]" for u in pictures)
+        question.options[o.letter] = f"{o.text.replace('[image]', '').strip()} {tags}".strip() or "[image]"
         question.images += [u for u in pictures if u not in question.images]
-    return bool(question.text or image_urls([stem, *context], base_url))
+
+
+def fill_question(question: Question, card: Tag, options: list[Option], base_url: str) -> None:
+    """Listing card: only good for the label, number and options (no real stem there)."""
+    stem, number = split_stem(card, options)
+    question.number = number or question.number
+    question.text = node_text(stem)
+    question.images = []
+    option_texts(question, options, base_url)
+
 
 def detail_url(href: str, page_url: str, subject: str) -> str | None:
+    """Canonical /classroom/<subject>/<id> (query string dropped), or None."""
     full = urljoin(page_url, href)
     match = DETAIL_PATH.match(urlsplit(full).path)
     if on_site(full) and match and match.group(1).lower() == subject:
         return f"{ROOT}/{subject}/{match.group(2)}"
     return None
+
 
 @dataclass
 class Listing:
@@ -670,12 +733,14 @@ class Listing:
     max_page: int | None
     suspicious: bool
 
+
 def parse_listing(html: str, page_url: str, subject: str) -> Listing:
     soup = BeautifulSoup(html, "lxml")
     anchors: dict[str, Tag] = {}
     for a in soup.find_all("a", href=True):
         if url := detail_url(a["href"], page_url, subject):
             anchors.setdefault(url, a)
+
     questions = []
     for url, anchor in anchors.items():
         card, node = None, anchor.parent
@@ -687,21 +752,24 @@ def parse_listing(html: str, page_url: str, subject: str) -> Listing:
                 if find_label(node):
                     card = node
                     break
-            if card is None:
-                card = node
+                if card is None:
+                    card = node
             node = node.parent
-        if card is None:
+        options = find_options(card) if card is not None else []
+        if not options:
+            log.warning("Skipping listing card with no options: %s", url)
             continue
         question = Question(url)
         if label := find_label(card):
             question.exam, question.year = label[0], label[1]
-        fill_question(question, card, find_options(card), page_url)
-        for node in list(_ancestors(card))[1:3]:
+        fill_question(question, card, options, page_url)
+        for node in list(_ancestors(card))[1:3]:  # number badge may sit just outside the card
             ids = {u for a in node.find_all("a", href=True) if (u := detail_url(a["href"], page_url, subject))}
             if question.number is None and len(ids) == 1 and (
-                match := re.match(r"(?:question\s*)?(\d{1,3})[.)]?\n", node_text(node), re.I)):
+                    match := re.match(r"(?:question\s*)?(\d{1,3})[.)]?\n", node_text(node), re.I)):
                 question.number = int(match.group(1))
         questions.append(question)
+
     pages = []
     for a in soup.find_all("a", href=True):
         parts = urlsplit(urljoin(page_url, a["href"]))
@@ -709,31 +777,38 @@ def parse_listing(html: str, page_url: str, subject: str) -> Listing:
             pages += [int(p) for p in parse_qs(parts.query).get("page", []) if p.isdigit()]
     for box in soup.find_all(class_=re.compile("pagination", re.I)):
         pages += [int(t) for t in box.stripped_strings if re.fullmatch(r"\d{1,4}", t)]
+
+    # No question links but question-like content means the selectors broke, not an empty year.
     suspicious = not anchors and bool(find_label(soup) and find_options(soup))
     return Listing(list(anchors), questions, max(pages) if pages else None, suspicious)
 
+
 NOISE = re.compile(r"breadcrumb|comment|discussion|disqus|sidebar|advert|quick-?questions?|related", re.I)
 BOILERPLATE = re.compile(
-    r"get myschool'?s detailed ai explanation|video explanation|no video available|"
-    r"view(?:explanation|answer)[^\n]*|explanation\s*&\s*discuss[^\n]*|report(?:an)?(?:error|question)[^\n]*",
-    re.I)
-EXPLAIN_HEADING = re.compile(r"(?:detailed)?(?:explanation|solution)s?\s*:?", re.I)
+    r"get myschool.?s detailed ai explanation|video explanation|no video available|"
+    r"view (?:explanation|answer)[^\n]*|explanation\s*&\s*discuss[^\n]*|report (?:an )?(?:error|question)[^\n]*", re.I)
+EXPLAIN_HEADING = re.compile(r"(?:detailed )?(?:explanation|solution)s?\s*:?", re.I)
+
 
 def strip_noise(soup: BeautifulSoup) -> None:
+    """Remove menus, ads and user comments. Comments must never become options or explanations."""
     def protected(el: Tag) -> bool:
-        return el.name in ("html", "body", "main") or el.find(string=BADGE_STRING) is not None
+        return el.name in ("html", "body", "main", "h1") or el.find("h1") is not None \
+            or el.find(string=BADGE_STRING) is not None
+
     for el in soup.find_all(True):
         if getattr(el, "decomposed", False) or protected(el):
             continue
-        marker = "".join(el.get("class", [])) + " " + str(el.get("id", ""))
+        marker = " ".join(el.get("class", [])) + " " + str(el.get("id", ""))
         if el.name in ("style", "nav", "header", "footer", "iframe", "noscript") or NOISE.search(marker) \
                 or (el.name == "script" and not str(el.get("type", "")).startswith("math/tex")) \
                 or (el.name == "form" and el.find("textarea")):
             el.decompose()
+    # Headings such as "Discussions (298)" or "Quick Questions": drop them and all that follows.
     for el in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "div", "p", "span"]):
         if getattr(el, "decomposed", False) or el.find(string=BADGE_STRING):
             continue
-        if re.fullmatch(r"(?:\d+\s*)?(?:discussions?|comments?)(?:\s*\(?\d+\)?)?|quick questions",
+        if re.fullmatch(r"(?:\d+\s*)?(?:discussions?|comments?)(?:\s*\(?\d+\)?)?|quick questions|post your contribution",
                         node_text(el), re.I):
             node = el
             while node is not None and node.name not in ("body", "main", "html"):
@@ -743,69 +818,125 @@ def strip_noise(soup: BeautifulSoup) -> None:
                 node = node.parent
             el.decompose()
 
-def find_answer(options: list[Option], block: Tag, marker) -> str | None:
-    if marker is not None:
-        context = node_text(marker.parent.parent or marker.parent)
-        if len(context) > 80:
-            context = node_text(marker.parent)
-        if match := CORRECT_LETTER.search(context):
-            return match.group(1).upper()
-    for node in _ancestors(marker.parent):
-        if node is block:
-            break
-        inside = [o for o in options if o.el is not None and (_inside(o.el, node) or _inside(node, o.el))]
-        if len(inside) == 1:
-            return inside[0].letter
-        if inside:
-            break
-    marked = []
+
+def option_rows(options: list[Option]) -> list[tuple[str, Tag]]:
+    """Each option's whole row: its highest ancestor that holds no other option."""
+    rows = []
     for o in options:
         if o.el is None:
             continue
-        chain = [o.el, *o.el.find_all(True)]
-        p = o.el.parent
-        while p is not None and p is not block:
-            chain.append(p)
-            p = p.parent
-        if any(
-            re.fullmatch(r"(?:is-)?correct(?:[-_](?:option|answer))?", c, re.I)
-            or re.search(r"DFFFEC|0C5132", c, re.I)
-            for el in chain for c in el.get("class", [])
-        ):
-            marked.append(o.letter)
+        row = o.el
+        while row.parent is not None and not any(
+                x is not o and x.el is not None and _inside(x.el, row.parent) for x in options):
+            row = row.parent
+        rows.append((o.letter, row))
+    return rows
+
+
+def badge_letter(soup: Tag) -> str | None:
+    for string in soup.find_all(string=BADGE_STRING):
+        for node in (string, string.parent, string.parent.parent):
+            text = str(node) if isinstance(node, NavigableString) else node_text(node)
+            if match := BADGE_LETTER.fullmatch(text.replace("\n", " ")):
+                return match.group(1).upper()
+    return None
+
+
+def find_answer(options: list[Option], soup: Tag) -> str | None:
+    """Green row first, then a lone <svg> tick, then the badge. A blank beats a wrong key."""
+    rows = option_rows(options)
+
+    def rows_with(pattern) -> list[str]:
+        return [letter for letter, row in rows
+                if any(pattern.match(c) for el in [row, *row.find_all(True)] for c in el.get("class", []))]
+
+    marked = rows_with(GREEN_CLASS) or rows_with(re.compile(r"(?:is-)?correct(?:[-_](?:option|answer))?$", re.I))
+    if len(marked) != 1:
+        marked = [letter for letter, row in rows if row.name == "svg" or row.find("svg") is not None]
+    visual = marked[0] if len(marked) == 1 else None
+    badge = badge_letter(soup)
+    if visual and badge and visual != badge:
+        log.warning("Highlighted option %s disagrees with badge %s; leaving answer blank", visual, badge)
+        return None
+    if visual or badge:
+        return visual or badge
+    inside = [letter for letter, row in rows if row.find(string=BADGE_STRING)]
+    return inside[0] if len(inside) == 1 else None
+
+
+def strip_badges(soup: Tag) -> None:
+    """Remove 'Correct Option b' so it never becomes explanation or context text."""
+    for string in soup.find_all(string=BADGE_STRING):
+        if string.parent is None or string.parent.name in ("html", "body", "main", "[document]"):
+            string.extract()
             continue
-        row = o.el.parent
-        if row is not None and row is not block:
-            row_classes = " ".join(row.get("class", []))
-            if re.search(r"DFFFEC|0C5132", row_classes, re.I) or row.find("svg") is not None:
-                marked.append(o.letter)
-    return marked[0] if len(marked) == 1 else None
+        node = string.parent
+        while node.parent is not None and node.parent.name not in ("html", "body", "main") \
+                and BADGE_LETTER.fullmatch(node_text(node.parent).replace("\n", " ")):
+            node = node.parent
+        # "Correct Option <b>b</b>" goes as one unit; never delete an element holding anything else
+        text = node_text(node).replace("\n", " ")
+        if BADGE_LETTER.fullmatch(text) or BADGE_STRING.match(text):
+            node.extract()
+        else:
+            string.extract()
+
+
+def text_above(block: Tag) -> list[str]:
+    """Lines shown above the question block (book title, instruction, passage)."""
+    lines: list[str] = []
+    node = block
+    while node is not None and node.name not in ("main", "body", "html"):
+        for sibling in node.previous_siblings:
+            if not isinstance(sibling, Tag) or sibling.name in ("script", "a"):
+                continue
+            linked = " ".join(node_text(a) for a in sibling.find_all("a"))
+            text = node_text(sibling)
+            if len(text) < 80 and any(LABEL.match(line.strip()) for line in text.split("\n")):
+                continue  # the small "Biology / jamb 2026" header, not part of the question
+            if text and len(linked) < len(text) * 0.6:  # skip link menus
+                lines = text.split("\n") + lines
+        node = node.parent
+    return lines
+
+
+def context_lines(lines: list[str], subject: str) -> str:
+    name = subject.replace("-", " ")
+    return "\n".join(
+        line.strip() for line in lines
+        if line.strip() not in ("", "[image]") and line.strip().lower() != name
+        and not LABEL.match(line.strip()) and not CHROME_TEXT.fullmatch(line.strip())
+        and not PAGE_TITLE.search(line) and not re.fullmatch(r"\s*(?:question\s*)?\d+[.):]?\s*", line, re.I))
+
 
 def find_explanation(soup: BeautifulSoup) -> list:
     for el in soup.find_all(class_=re.compile(r"explanation|solution", re.I)) + \
             soup.find_all(id=re.compile(r"explanation|solution", re.I)):
-        marker = "".join(el.get("class", [])) + str(el.get("id", ""))
+        marker = " ".join(el.get("class", [])) + str(el.get("id", ""))
         if el.name in ("a", "button") or re.search("video|btn|button", marker, re.I):
             continue
-        if BOILERPLATE.sub("", node_text(el)).strip(":\n").lower() not in ("", "explanation"):
+        if BOILERPLATE.sub("", node_text(el)).strip(" :\n").lower() not in ("", "explanation"):
             return [el]
     for heading in soup.find_all(["h2", "h3", "h4", "h5", "h6", "strong", "b"]):
         if EXPLAIN_HEADING.fullmatch(node_text(heading)):
             anchor = heading
             if heading.name in ("strong", "b") and not any(
-                str(s).strip() if isinstance(s, NavigableString) else True for s in heading.next_siblings):
+                    str(s).strip() if isinstance(s, NavigableString) else True for s in heading.next_siblings):
                 anchor = heading.parent
             following = []
             for sibling in anchor.next_siblings:
                 if isinstance(sibling, Tag) and re.fullmatch(r"h[1-6]", sibling.name):
                     break
                 following.append(sibling)
-            if BOILERPLATE.sub("", "".join(node_text(s) for s in following)).strip():
+            if BOILERPLATE.sub("", " ".join(node_text(s) for s in following)).strip():
                 return following
     return []
 
+
 def parse_detail(html: str, url: str) -> tuple[Question, Tag | None]:
+    """Returns the question and the element that held the options (for diagnostics)."""
     soup = BeautifulSoup(html, "lxml")
+    subject = urlsplit(url).path.strip("/").split("/")[1]
     question = Question(url)
     for a in soup.find_all("a", href=True):
         query = parse_qs(urlsplit(a["href"]).query)
@@ -814,51 +945,64 @@ def parse_detail(html: str, url: str) -> tuple[Question, Tag | None]:
             question.year = int(query["exam_year"][0])
             break
     strip_noise(soup)
-    if question.year is None and (label := find_label(soup)):
+    if label := find_label(soup):  # the label on the page beats any link
         question.exam, question.year = label[0], label[1]
-    marker = soup.find(string=BADGE_STRING)
+
+    heading = soup.find("h1")
     block, options = None, []
-    for node in (_ancestors(marker.parent) if marker is not None else []):
+    for node in (_ancestors(heading.parent) if heading is not None else []):
+        if node.name in ("html", "[document]"):
+            break
         options = find_options(node)
         if options:
             block = node
             break
     if block is None:
-        body = soup.find("main") or soup.body
-        options = find_options(body) if body else []
-    if options:
-        holders = [o.el for o in options if o.el is not None]
-        block = next(a for a in _ancestors(holders[0].parent)
-                     if all(_inside(h, a) for h in holders)) if holders else body
-    if block is None:
         return question, None
-    question.answer = find_answer(options, block, marker)
-    card = block
-    for _ in range(4):
-        found_stem = fill_question(question, card, options, url, trim_header=True)
-        if found_stem or card.parent is None or card.parent.name in ("body", "html"):
-            break
-        card = card.parent
+
+    question.answer = find_answer(options, soup)
+    option_texts(question, options, url)
+    if question.answer not in question.options:
+        question.answer = None
+    strip_badges(soup)
+
+    above_options, question.number = split_stem(block, options)
+    stem = above_options.find("h1")
+    if stem is not None:
+        text = node_text(stem)
+        if LABEL.match(text) or PAGE_TITLE.search(text) or text.lower() == subject.replace("-", " "):
+            text = ""  # a page title, not a question
+        stem.extract()
+        diagrams = above_options.find_all("img")
+        pictures = image_urls([stem, above_options], url)
+        question.text = text
+        question.context = context_lines(text_above(block) + node_text(above_options).split("\n"), subject)
+        if text or pictures:
+            question.html = clean_html([*stem.contents, *diagrams], url)
+            question.images += [u for u in pictures if u not in question.images]
+
     nodes = find_explanation(soup)
     if nodes:
-        raw_text = BOILERPLATE.sub("", "\n".join(node_text(n) for n in nodes))
-        raw_text = re.sub(r"\n{2,}", "\n", raw_text).strip(":\n")
-        raw_text = re.sub(r"^(?:detailed)?(?:explanation|solution)\s*:?\s*\n?", "", raw_text, flags=re.I)
-        if not question.answer:
-            if match := CORRECT_LETTER.search(raw_text):
-                letter = match.group(1).upper()
-                question.answer = letter if letter in question.options else None
-        cleaned_expl = re.sub(
-            r"^\s*correct\s+(?:option|answer)\s*[:=\-]?\s*\(?[a-e]\)?\s*\n?",
-            "", raw_text, flags=re.I).strip()
-        if cleaned_expl:
-            question.explanation = cleaned_expl
+        text = BOILERPLATE.sub("", "\n".join(node_text(n) for n in nodes))
+        text = re.sub(r"\n{2,}", "\n", text).strip(" :\n")
+        text = re.sub(r"^(?:detailed )?(?:explanation|solution)\s*:?\s*\n?", "", text, flags=re.I).strip()
+        if text:
+            question.explanation = text
             question.explanation_html = BOILERPLATE.sub("", clean_html(nodes, url))
             question.images += [u for u in image_urls(nodes, url) if u not in question.images]
+            if not question.answer and (match := CORRECT_LETTER.search(text)):
+                letter = match.group(1).upper()
+                question.answer = letter if letter in question.options else None
     return question, block
+
+
+def has_stem(q: Question) -> bool:
+    return bool(q.text.replace("[image]", "").strip() or "<img" in q.html)
+
 
 # ---------------------------------------------------------------- images
 def process_image(data: bytes) -> tuple[bytes, str, str, int | None, int | None]:
+    """Downscale to 1280px wide; return (bytes, extension, mime, width, height)."""
     if b"<svg" in data[:500].lower():
         return data, "svg", "image/svg+xml", None, None
     image = Image.open(io.BytesIO(data))
@@ -869,31 +1013,35 @@ def process_image(data: bytes) -> tuple[bytes, str, str, int | None, int | None]
         if image.mode in ("P", "1"):
             image = image.convert("RGBA")
         image = image.resize((1280, max(1, round(image.height * 1280 / image.width))), Image.LANCZOS)
-        out = io.BytesIO()
-        if source == "JPEG":
-            image.convert("RGB").save(out, "JPEG", quality=85, optimize=True)
-            ext, mime = "jpg", "image/jpeg"
-        else:
-            if image.mode not in ("RGB", "RGBA", "L", "LA", "P", "1"):
-                image = image.convert("RGBA")
-            image.save(out, "PNG", optimize=True)
-            ext, mime = "png", "image/png"
-        result = out.getvalue()
-        if not resized and source in ("JPEG", "PNG") and len(data) <= len(result):
-            result = data
-        return result, ext, mime, image.width, image.height
+    out = io.BytesIO()
+    if source == "JPEG":
+        image.convert("RGB").save(out, "JPEG", quality=85, optimize=True)
+        ext, mime = "jpg", "image/jpeg"
+    else:
+        if image.mode not in ("RGB", "RGBA", "L", "LA", "P", "1"):
+            image = image.convert("RGBA")
+        image.save(out, "PNG", optimize=True)
+        ext, mime = "png", "image/png"
+    result = out.getvalue()
+    if not resized and source in ("JPEG", "PNG") and len(data) <= len(result):
+        result = data
+    return result, ext, mime, image.width, image.height
+
 
 # ---------------------------------------------------------------- hashing
 def normalise(text: str) -> str:
     text = unicodedata.normalize("NFKC", text or "").casefold()
     return re.sub(r"\s+", " ", text).strip(" .:?…_")
 
+
 def sha(*parts: str) -> str:
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
+
 
 # ---------------------------------------------------------------- pipeline
 class SelectorDrift(Exception):
     pass
+
 
 def subject_slugs(html: str) -> list[str]:
     slugs: list[str] = []
@@ -906,16 +1054,19 @@ def subject_slugs(html: str) -> list[str]:
                 slugs.append(slug)
     return slugs
 
+
 class Archiver:
     def __init__(self, cfg: Config, conn: sqlite3.Connection, store, fetcher):
         self.cfg, self.db, self.store, self.http = cfg, conn, store, fetcher
         self.pages = self.added = self.uploaded = self.errors = 0
-        self.answer_pages: list[int] = []
+        self.answer_pages: list[int] = []   # question pages this run that had no answer
         self.answers_found = 0
         self.stop_reason: str | None = None
         self.started = now()
 
+    # -- discovery
     def seed(self) -> None:
+        """Read subject links from /classroom, then queue one JAMB listing per subject-year."""
         slugs = subject_slugs(self.http.get(ROOT).text)
         if not slugs:
             raise SystemExit("No subject links found on /classroom. Run diagnostic mode.")
@@ -927,7 +1078,7 @@ class Archiver:
                 continue
             rank = order.get(slug, len(order) + position)
             add_link(self.db, f"{ROOT}/{slug}", "subject", ROOT, slug, status="done")
-            for year in range(self.cfg.year_to, self.cfg.year_from - 1, -1):
+            for year in range(self.cfg.year_to, self.cfg.year_from - 1, -1):  # newest first
                 url = f"{ROOT}/{slug}?{urlencode({'exam_type': 'jamb', 'exam_year': year})}"
                 priority = rank * 1000 + (2100 - year)
                 add_link(self.db, url, "year_page", f"{ROOT}/{slug}", slug, year, priority)
@@ -936,7 +1087,12 @@ class Archiver:
         self.db.commit()
 
     def apply_resets(self) -> None:
-        if self.cfg.refresh:
+        if self.db.execute("PRAGMA user_version").fetchone()[0] < PARSER_VERSION:
+            count = self.db.execute("UPDATE discovered_links SET status='pending', attempts=0 "
+                                    "WHERE link_type='question_page' AND status!='skipped'").rowcount
+            self.db.execute(f"PRAGMA user_version = {PARSER_VERSION}")
+            log.info("Parser updated: %d question pages queued to be fetched again", count)
+        if self.cfg.refresh:  # look for newly added questions
             self.db.execute("UPDATE discovered_links SET status='pending', attempts=0 WHERE link_type='year_page'")
         if self.cfg.retry_failed:
             self.db.execute("UPDATE discovered_links SET status='pending', attempts=0 WHERE status='failed'")
@@ -961,34 +1117,22 @@ class Archiver:
             "UPDATE discovered_links SET status=?, last_error=?, attempts=attempts+?, processed_at=? WHERE id=?",
             (status, error, count, now(), row_id))
 
+    # -- storing
     def upsert(self, q: Question, subject: str, year: int | None) -> int:
+        """Insert or refresh one occurrence from its question page."""
         old = self.db.execute("SELECT * FROM questions WHERE source_url=?", (q.url,)).fetchone()
         stamp = now()
         if old is None:
             self.db.execute("INSERT INTO questions(source_url,source_site,exam,subject,year,created_at,updated_at) "
-                           "VALUES(?,?,?,?,?,?,?)", (q.url, SITE, "JAMB", subject, q.year or year, stamp, stamp))
+                            "VALUES(?,?,?,?,?,?,?)", (q.url, SITE, "JAMB", subject, q.year or year, stamp, stamp))
             old = self.db.execute("SELECT * FROM questions WHERE source_url=?", (q.url,)).fetchone()
             self.added += 1
-        new: dict[str, object] = {"updated_at": stamp}
-        if q.year:
-            new["year"] = q.year
-        if q.number:
-            new["question_number"] = q.number
-        stored = old["question_text"] or ""
-        if q.text and (not stored or stored.endswith(("...", "…"))):
-            new["question_text"], new["question_html_cleaned"] = q.text, q.html
-        elif q.html and not old["question_html_cleaned"]:
-            new["question_html_cleaned"] = q.html
-        if q.context:
-            new["context_text"] = q.context
-        have = sum(old[f"option_{c}"] is not None for c in "abcde")
-        if q.options and (q.answer or not have):
-            for c in "abcde":
-                new[f"option_{c}"] = q.options.get(c.upper())
-        if q.answer:
-            new["correct_answer"] = q.answer
-        if q.explanation:
-            new["explanation"], new["explanation_html_cleaned"] = q.explanation, q.explanation_html
+        new: dict[str, object] = {
+            "updated_at": stamp, "year": q.year or year, "question_number": q.number,
+            "question_text": q.text, "question_html_cleaned": q.html, "context_text": q.context or None,
+            "correct_answer": q.answer, "explanation": q.explanation or None,
+            "explanation_html_cleaned": q.explanation_html or None,
+            **{f"option_{c}": q.options.get(c.upper()) for c in "abcde"}}
         sets = ", ".join(f"{k}=?" for k in new)
         self.db.execute(f"UPDATE questions SET {sets} WHERE id=?", (*new.values(), old["id"]))
         self.rehash(old["id"])
@@ -1000,17 +1144,19 @@ class Archiver:
         stem = normalise(row["question_text"])
         images = sorted(r[0] for r in self.db.execute("SELECT sha256 FROM images WHERE question_id=?", (qid,)))
         content = sha(stem, normalise(row["context_text"]), *options)
+        # Image hashes stop two different diagram questions with the same wording being grouped.
         real_stem = stem.replace("[image]", "").strip()
         group = sha(content, *images) if (real_stem or images) else None
         self.db.execute("UPDATE questions SET content_hash=?, duplicate_group_hash=? WHERE id=?", (content, group, qid))
 
     def link_duplicates(self) -> None:
         self.db.execute("UPDATE questions SET canonical_question_id = CASE WHEN duplicate_group_hash IS NULL THEN id "
-                       "ELSE (SELECT MIN(x.id) FROM questions x WHERE x.duplicate_group_hash = "
-                       "questions.duplicate_group_hash) END")
+                        "ELSE (SELECT MIN(x.id) FROM questions x WHERE x.duplicate_group_hash = "
+                        "questions.duplicate_group_hash) END")
         self.db.commit()
 
     def save_images(self, qid: int, q: Question) -> str | None:
+        """Upload new images. Returns an error string if any could be retried later."""
         retry_error = None
         stored_keys: dict[str, str] = {}
         earlier = self.db.execute("SELECT question_html_cleaned FROM questions WHERE id=?", (qid,)).fetchone()[0]
@@ -1023,7 +1169,7 @@ class Archiver:
                     info = (row["sha256"], row["b2_key"], row["width"], row["height"], row["bytes"], row["mime_type"])
                 else:
                     used = self.db.execute("SELECT COALESCE(SUM(bytes),0) FROM "
-                                          "(SELECT DISTINCT sha256, bytes FROM images)").fetchone()[0]
+                                           "(SELECT DISTINCT sha256, bytes FROM images)").fetchone()[0]
                     if used >= self.cfg.max_image_mb * 1_000_000:
                         raise FetchError("image storage budget reached")
                     if original.startswith("data:"):
@@ -1039,17 +1185,18 @@ class Archiver:
                         self.store.put_bytes(key, data, mime)
                         self.uploaded += 1
                     info = (digest, key, width, height, len(data), mime)
-                    self.db.execute(
-                        "INSERT OR IGNORE INTO images(question_id,sha256,original_url,b2_key,width,height,bytes,"
-                        "mime_type,created_at) VALUES(?,?,?,?,?,?,?,?,?)", (qid, info[0], label, *info[1:], now()))
-                    stored_keys[original] = info[1]
+                self.db.execute(
+                    "INSERT OR IGNORE INTO images(question_id,sha256,original_url,b2_key,width,height,bytes,"
+                    "mime_type,created_at) VALUES(?,?,?,?,?,?,?,?,?)", (qid, info[0], label, *info[1:], now()))
+                stored_keys[original] = info[1]
             except FetchError as exc:
                 log.warning("Image %s: %s", label[:120], exc)
                 if not exc.permanent:
                     retry_error = f"image: {exc}"
-            except Exception as exc:
+            except Exception as exc:  # broken image or upload hiccup
                 log.warning("Image %s: %s", label[:120], exc)
                 retry_error = f"image: {type(exc).__name__}: {exc}"
+        # Point the cleaned HTML and picture options at the archived copies.
         fields = ["question_html_cleaned", "explanation_html_cleaned", *[f"option_{c}" for c in "abcde"]]
         row = self.db.execute(f"SELECT {','.join(fields)} FROM questions WHERE id=?", (qid,)).fetchone()
         values = list(row)
@@ -1062,6 +1209,7 @@ class Archiver:
         self.rehash(qid)
         return retry_error
 
+    # -- page handlers
     def handle_listing(self, row) -> None:
         url, subject, year = row["url"], row["subject"], row["year"]
         page = int(parse_qs(urlsplit(url).query).get("page", ["1"])[0])
@@ -1081,9 +1229,8 @@ class Archiver:
                 add_link(self.db, link, "question_page", url, subject, q.year, status="skipped")
                 continue
             add_link(self.db, link, "question_page", url, subject, (q.year if q else None) or year, row["priority"])
-            if q:
-                self.upsert(q, subject, year)
-        more = page < listing.max_page if listing.max_page else len(listing.links) >= 5
+        more = page < listing.max_page if listing.max_page else len(listing.links) >= 5  # 5 per page
+        # Stop if this page only repeats questions already seen on another page.
         if more and fresh_elsewhere and page < 2000:
             nxt = f"{ROOT}/{subject}?{urlencode({'exam_type': 'jamb', 'exam_year': year, 'page': page + 1})}"
             add_link(self.db, nxt, "year_page", url, subject, year, row["priority"])
@@ -1095,9 +1242,10 @@ class Archiver:
         if q.exam and q.exam not in JAMB_EXAMS:
             self.mark(row["id"], "skipped", f"not JAMB ({q.exam})")
             return
-        existing = self.db.execute("SELECT option_a FROM questions WHERE source_url=?", (url,)).fetchone()
-        if not q.options and not (existing and existing["option_a"]):
+        if not q.options:
             raise SelectorDrift("no options found on question page")
+        if not has_stem(q):
+            raise SelectorDrift("no question stem in <h1>; not saved")
         qid = self.upsert(q, subject, row["year"])
         image_error = self.save_images(qid, q)
         stored = self.db.execute("SELECT correct_answer FROM questions WHERE id=?", (qid,)).fetchone()[0]
@@ -1126,13 +1274,13 @@ class Archiver:
                 try:
                     self.pages += 1
                     (self.handle_listing if row["link_type"] == "year_page" else self.handle_question)(row)
-                    failures = blocked = 0
+                    failures = blocked = drift = 0
                 except FetchError as exc:
                     self.errors += 1
                     log.warning("%s: %s", row["url"], exc)
                     if exc.permanent:
                         self.mark(row["id"], "skipped", str(exc))
-                    else:
+                    else:  # a block is not the URL's fault, so do not use up an attempt
                         self.mark(row["id"], "failed", str(exc), count=0 if exc.blocked else 1)
                         failures += 1
                         blocked += exc.blocked
@@ -1144,7 +1292,7 @@ class Archiver:
                     log.warning("%s: %s", row["url"], exc)
                     self.mark(row["id"], "failed", str(exc))
                     if drift >= 10:
-                        self.stop_reason = "parser failed on 10 pages; run diagnostic mode"
+                        self.stop_reason = "parser failed on 10 pages in a row; run diagnostic mode"
                 except Exception as exc:
                     self.errors += 1
                     log.exception("Error on %s", row["url"])
@@ -1153,7 +1301,7 @@ class Archiver:
                 if len(self.answer_pages) >= 25 and not self.answers_found:
                     self.stop_reason = "no answers found on 25 question pages; run diagnostic mode"
                     self.db.executemany("UPDATE discovered_links SET status='pending', attempts=0 WHERE id=?",
-                                       [(i,) for i in self.answer_pages])
+                                        [(i,) for i in self.answer_pages])
                 if self.pages % 25 == 0:
                     log.info("pages=%d new=%d images=%d errors=%d", self.pages, self.added, self.uploaded, self.errors)
                 if time.monotonic() - last_save > self.cfg.checkpoint_minutes * 60:
@@ -1164,8 +1312,8 @@ class Archiver:
         finally:
             self.link_duplicates()
             self.db.execute("UPDATE run_log SET finished_at=?, pages_processed=?, questions_added=?, "
-                           "images_uploaded=?, errors=?, notes=? WHERE run_id=?",
-                           (now(), self.pages, self.added, self.uploaded, self.errors, self.stop_reason, run_id))
+                            "images_uploaded=?, errors=?, notes=? WHERE run_id=?",
+                            (now(), self.pages, self.added, self.uploaded, self.errors, self.stop_reason, run_id))
             self.db.commit()
 
     def remaining(self) -> int:
@@ -1173,9 +1321,12 @@ class Archiver:
             "SELECT COUNT(*) FROM discovered_links WHERE link_type IN ('year_page','question_page') AND "
             "(status='pending' OR (status='failed' AND attempts < ?))", (self.cfg.max_attempts,)).fetchone()[0]
 
+
 # ---------------------------------------------------------------- diagnostic mode
 def skeleton(node: Tag, limit: int = 60) -> str:
+    """Tag/class outline with very short text: enough to tune selectors."""
     lines: list[str] = []
+
     def walk(el, depth):
         if len(lines) >= limit:
             return
@@ -1184,15 +1335,19 @@ def skeleton(node: Tag, limit: int = 60) -> str:
         lines.append(f"{'  ' * depth}<{el.name}{'.' + classes if classes else ''}> {own}")
         for child in el.find_all(True, recursive=False):
             walk(child, depth + 1)
+
     walk(node, 0)
     return "\n".join(lines)
 
+
 def show(q: Question) -> None:
+    """Truncated on purpose: Actions logs of a public repository are public."""
     short = lambda s: (s or "")[:60].replace("\n", " ")
     print(json.dumps({"url": q.url, "exam": q.exam, "year": q.year, "number": q.number,
-                      "text": short(q.text), "options": {k: short(v) for k, v in q.options.items()},
+                      "text": short(q.text), "context": short(q.context), "options": {k: short(v) for k, v in q.options.items()},
                       "answer": q.answer, "explanation": short(q.explanation),
                       "images": [u[:100] for u in q.images]}, indent=2, ensure_ascii=False))
+
 
 def diagnostic(cfg: Config, fetcher) -> int:
     default = [f"{ROOT}/biology?exam_type=jamb&exam_year=1978",
@@ -1214,23 +1369,23 @@ def diagnostic(cfg: Config, fetcher) -> int:
             listing = parse_listing(html, url, subject)
             print(f"question links: {len(listing.links)}, cards parsed: {len(listing.questions)}, "
                   f"max page: {listing.max_page}")
-            for q in listing.questions[:2]:
-                show(q)
-            if not listing.links or not listing.questions or not all(q.options for q in listing.questions):
+            print("(listing pages have no question stems; that is normal)")
+            if not listing.links or not listing.questions:
                 ok = False
-            soup = BeautifulSoup(html, "lxml")
-            print("--- outline of listing page\n" + skeleton(soup.find("main") or soup.body or soup, 90))
+                soup = BeautifulSoup(html, "lxml")
+                print("--- outline of listing page\n" + skeleton(soup.find("main") or soup.body or soup, 90))
             if not listing.links:
                 continue
             detail = listing.links[0]
         print(f"----- question page {detail}")
         q, block = parse_detail(fetcher.get(detail).text, detail)
         show(q)
-        ok &= bool(q.options and q.answer and (q.text or q.images))
+        ok &= bool(q.options and q.answer and has_stem(q))
         if block is not None:
             print("--- outline around the options\n" + skeleton(block.parent or block))
     print("\nRESULT:", "looks good" if ok else "NEEDS TUNING (paste this log back for selector fixes)")
     return 0 if ok else 1
+
 
 # ---------------------------------------------------------------- main
 def main() -> int:
@@ -1239,6 +1394,7 @@ def main() -> int:
     fetcher = Fetcher(cfg)
     if _flag("DIAGNOSTIC_MODE"):
         return diagnostic(cfg, fetcher)
+
     store = make_store()
     forced = cfg.refresh or cfg.retry_failed or cfg.reparse_missing
     state_file = Path("state.json")
@@ -1246,22 +1402,28 @@ def main() -> int:
         state = json.loads(state_file.read_text())
         if state.get("complete") and state.get("fingerprint") == cfg.fingerprint():
             log.info("Archive already complete. Use refresh or retry_failed to run again.")
-            return 0
+            return 0  # skips the database download, saving quota
+
     DB_FILE.unlink(missing_ok=True)
     log.info("Existing database downloaded" if fetch_database(store) else "No database yet; creating one")
     conn = open_db()
     archiver = Archiver(cfg, conn, store, fetcher)
+
     def stop(signum, _frame):
         archiver.stop_reason = f"signal {signum}"
+
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
+
     def checkpoint():
         save_database(store, conn, cfg.keep_db_versions)
+
     try:
         fetcher.load_robots()
         archiver.run(checkpoint)
     finally:
         checkpoint()
+
     left = archiver.remaining()
     complete = left == 0 and archiver.stop_reason is None
     store.put_bytes(STATE_KEY, json.dumps({"complete": complete, "fingerprint": cfg.fingerprint(),
@@ -1272,6 +1434,7 @@ def main() -> int:
              f" | STOPPED: {archiver.stop_reason}" if archiver.stop_reason else "")
     conn.close()
     return 1 if archiver.stop_reason else 0
+
 
 if __name__ == "__main__":
     sys.exit(main())
