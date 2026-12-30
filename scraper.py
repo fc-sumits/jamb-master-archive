@@ -30,10 +30,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+
 import requests
 from bs4 import BeautifulSoup, NavigableString, Tag
 from bs4.element import PreformattedString
 from PIL import Image, ImageOps
+
 BASE = "https://myschool.ng"
 ROOT = f"{BASE}/classroom"
 SITE = "myschool.ng"
@@ -41,10 +43,11 @@ DB_FILE = Path("jamb.sqlite")
 DB_KEY = "db/jamb.sqlite.gz"
 STATE_KEY = "db/state.json"
 NOT_SUBJECTS = {"jamb-syllabus", "jamb-brochure", "syllabus", "brochure", "video-lessons",
-"topic-videos", "novels", "exam", "search", "bookmarks", "questions"}
+                "topic-videos", "novels", "exam", "search", "bookmarks", "questions"}
 JAMB_EXAMS = {"jamb", "utme"}
 log = logging.getLogger("jamb")
 
+# ---------------------------------------------------------------- configuration
 def _int(name: str, default: int) -> int:
     value = os.getenv(name, "").strip()
     return int(value) if value else default
@@ -74,17 +77,18 @@ class Config:
     retry_failed: bool = field(default_factory=lambda: _flag("RETRY_FAILED"))
     reparse_missing: bool = field(default_factory=lambda: _flag("REPARSE_MISSING_ANSWERS"))
     contact: str = field(default_factory=lambda: os.getenv("SCRAPER_CONTACT", "").strip() or "<set SCRAPER_CONTACT>")
-    
+
     @property
     def user_agent(self) -> str:
         return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    
+
     def fingerprint(self) -> str:
         return f"{sorted(self.subjects)}|{self.year_from}-{self.year_to}"
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
+# ---------------------------------------------------------------- storage
 class LocalStore:
     def __init__(self, root: str = "local_store"):
         self.root = Path(root)
@@ -124,11 +128,11 @@ class B2Store:
             aws_access_key_id=os.environ["B2_KEY_ID"],
             aws_secret_access_key=os.environ["B2_APP_KEY"], config=boto_cfg)
         self.bucket = os.environ["B2_BUCKET"].strip()
-    
+
     @staticmethod
     def _is_missing(exc) -> bool:
         return exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}
-    
+
     def get(self, key: str, dest: Path) -> bool:
         from botocore.exceptions import ClientError
         try:
@@ -138,7 +142,7 @@ class B2Store:
             if self._is_missing(exc):
                 return False
             raise
-    
+
     def exists(self, key: str) -> bool:
         from botocore.exceptions import ClientError
         try:
@@ -148,13 +152,13 @@ class B2Store:
             if self._is_missing(exc):
                 return False
             raise
-    
+
     def put_bytes(self, key: str, data: bytes, content_type: str) -> None:
         self.client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
-    
+
     def put_file(self, key: str, src: Path, content_type: str) -> None:
         self.client.upload_file(str(src), self.bucket, key, ExtraArgs={"ContentType": content_type})
-    
+
     def prune_versions(self, key: str, keep: int) -> None:
         try:
             resp = self.client.list_object_versions(Bucket=self.bucket, Prefix=key)
@@ -192,34 +196,38 @@ def save_database(store, conn: sqlite3.Connection, keep: int, path: Path = DB_FI
     packed.unlink()
     store.prune_versions(DB_KEY, keep)
 
+# ---------------------------------------------------------------- database
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS discovered_links(
-id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, parent_url TEXT,
-link_type TEXT NOT NULL DEFAULT 'unknown', exam TEXT, subject TEXT, year INTEGER,
-status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
-last_error TEXT, discovered_at TEXT NOT NULL, processed_at TEXT,
-priority INTEGER NOT NULL DEFAULT 100000);
+    id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, parent_url TEXT,
+    link_type TEXT NOT NULL DEFAULT 'unknown', exam TEXT, subject TEXT, year INTEGER,
+    status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT, discovered_at TEXT NOT NULL, processed_at TEXT,
+    priority INTEGER NOT NULL DEFAULT 100000);
 CREATE INDEX IF NOT EXISTS ix_links_queue ON discovered_links(status, link_type, priority, id);
+
 CREATE TABLE IF NOT EXISTS questions(
-id INTEGER PRIMARY KEY, source_url TEXT NOT NULL UNIQUE, source_site TEXT NOT NULL,
-exam TEXT, subject TEXT, year INTEGER, question_number INTEGER,
-question_text TEXT, question_html_cleaned TEXT, context_text TEXT,
-option_a TEXT, option_b TEXT, option_c TEXT, option_d TEXT, option_e TEXT,
-correct_answer TEXT, explanation TEXT, explanation_html_cleaned TEXT,
-image_keys TEXT NOT NULL DEFAULT '[]', content_hash TEXT, duplicate_group_hash TEXT,
-canonical_question_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    id INTEGER PRIMARY KEY, source_url TEXT NOT NULL UNIQUE, source_site TEXT NOT NULL,
+    exam TEXT, subject TEXT, year INTEGER, question_number INTEGER,
+    question_text TEXT, question_html_cleaned TEXT, context_text TEXT,
+    option_a TEXT, option_b TEXT, option_c TEXT, option_d TEXT, option_e TEXT,
+    correct_answer TEXT, explanation TEXT, explanation_html_cleaned TEXT,
+    image_keys TEXT NOT NULL DEFAULT '[]', content_hash TEXT, duplicate_group_hash TEXT,
+    canonical_question_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_q_dup ON questions(duplicate_group_hash);
 CREATE INDEX IF NOT EXISTS ix_q_subject ON questions(subject, year);
+
 CREATE TABLE IF NOT EXISTS images(
-id INTEGER PRIMARY KEY, question_id INTEGER REFERENCES questions(id), sha256 TEXT NOT NULL,
-original_url TEXT NOT NULL, b2_key TEXT NOT NULL, width INTEGER, height INTEGER,
-bytes INTEGER, mime_type TEXT, created_at TEXT NOT NULL,
-UNIQUE(question_id, original_url));
+    id INTEGER PRIMARY KEY, question_id INTEGER REFERENCES questions(id), sha256 TEXT NOT NULL,
+    original_url TEXT NOT NULL, b2_key TEXT NOT NULL, width INTEGER, height INTEGER,
+    bytes INTEGER, mime_type TEXT, created_at TEXT NOT NULL,
+    UNIQUE(question_id, original_url));
 CREATE INDEX IF NOT EXISTS ix_img_url ON images(original_url);
+
 CREATE TABLE IF NOT EXISTS run_log(
-run_id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT, pages_processed INTEGER DEFAULT 0,
-questions_added INTEGER DEFAULT 0, images_uploaded INTEGER DEFAULT 0,
-errors INTEGER DEFAULT 0, notes TEXT);
+    run_id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT, pages_processed INTEGER DEFAULT 0,
+    questions_added INTEGER DEFAULT 0, images_uploaded INTEGER DEFAULT 0,
+    errors INTEGER DEFAULT 0, notes TEXT);
 """
 
 def open_db(path: Path = DB_FILE) -> sqlite3.Connection:
@@ -235,6 +243,7 @@ def add_link(conn, url, link_type, parent=None, subject=None, year=None,
         "discovered_at,priority) VALUES(?,?,?,?,?,?,?,?,?)",
         (url, parent, link_type, "JAMB", subject, year, status, now(), priority))
 
+# ---------------------------------------------------------------- polite HTTP
 class FetchError(Exception):
     def __init__(self, message: str, permanent: bool = False, blocked: bool = False):
         super().__init__(message)
@@ -258,7 +267,7 @@ class Robots:
                     if value:
                         groups[a].append((key == "allow", value))
         self.rules = next((r for a, r in groups.items() if a != "*" and a in agent), groups.get("*", []))
-    
+
     def allowed(self, url: str) -> bool:
         parts = urlsplit(url)
         path = parts.path + (f"?{parts.query}" if parts.query else "")
@@ -280,7 +289,7 @@ class Fetcher:
         self.session.headers.update({"User-Agent": cfg.user_agent, "Accept-Language": "en"})
         self.last = 0.0
         self.robots: Robots | None = None
-    
+
     def load_robots(self) -> None:
         try:
             text = self.get(f"{BASE}/robots.txt").text
@@ -290,12 +299,12 @@ class Fetcher:
             text = ""
         self.robots = Robots(text)
         log.info("robots.txt:\n%s", text.strip() or "(none)")
-    
+
     def _wait(self) -> None:
         pause = self.last + random.uniform(self.cfg.delay_min, self.cfg.delay_max) - time.monotonic()
         if pause > 0:
             time.sleep(pause)
-    
+
     def get(self, url: str) -> requests.Response:
         if self.robots and on_site(url) and not self.robots.allowed(url):
             raise FetchError("disallowed by robots.txt", permanent=True)
@@ -320,16 +329,17 @@ class Fetcher:
                 error = f"HTTP {code}"
                 if code != 429 and code < 500:
                     raise FetchError(error)
-            header = resp.headers.get("Retry-After", "")
-            retry_after = min(int(header), 180) if header.isdigit() else 0
+                header = resp.headers.get("Retry-After", "")
+                retry_after = min(int(header), 180) if header.isdigit() else 0
             finally:
                 self.last = time.monotonic()
             if attempt < 3:
                 time.sleep(max(retry_after, 5 * attempt ** 2))
         raise FetchError(f"{error} after 3 attempts", blocked=error == "HTTP 429")
 
+# ---------------------------------------------------------------- HTML to text
 BLOCKS = {"p", "div", "li", "ul", "ol", "table", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
-"blockquote", "section", "article", "header", "footer", "pre"}
+          "blockquote", "section", "article", "header", "footer", "pre"}
 
 def node_text(node) -> str:
     out: list[str] = []
@@ -366,7 +376,7 @@ def node_text(node) -> str:
     return re.sub(r" ?\n[\n ]*", "\n", text).strip()
 
 KEEP_TAGS = {"p", "br", "sub", "sup", "em", "strong", "b", "i", "u", "ul", "ol", "li", "table",
-"thead", "tbody", "tr", "td", "th", "img", "div", "pre", "blockquote", "script"}
+             "thead", "tbody", "tr", "td", "th", "img", "div", "pre", "blockquote", "script"}
 
 def clean_html(nodes, base_url: str) -> str:
     soup = BeautifulSoup("".join(str(n) for n in nodes), "lxml")
@@ -397,12 +407,13 @@ def clean_html(nodes, base_url: str) -> str:
             tag.decompose()
     return body.decode_contents().strip()
 
+# ---------------------------------------------------------------- option detection
 LETTERS = "ABCDE"
 PUNCT_MARKER = re.compile(r"^\(?\s*([A-Ea-e])\s*(?:\)|[.:](?=\s|$))\s*(.*)$", re.S)
-# FIX 1: Made separator optional to match "Correct Option b" (space only)
 CORRECT_LETTER = re.compile(
     r"correct\s+(?:option|answer)\s*(?:is\s*)?[:=\-]?\s*\(?([A-E])(?!\w)\)?", re.I)
-BADGE_STRING = re.compile(r"^\s*[\(\[]?\s*correct\s+(?:option|answer)\s*[\)\]]?\s*[:=-]?\s*(?:\(?[A-E]\)?)?\s*\.?\s*$", re.I)
+BADGE_STRING = re.compile(
+    r"^\s*[\(\[]?\s*correct\s+(?:option|answer)\s*[\)\]]?\s*[:=-]?\s*(?:\(?[A-E]\)?)?\s*\.?\s*$", re.I)
 ANSWER_BADGE = re.compile(r"[\(\[]?\s*correct\s+(?:option|answer)\s*[\)\]]?:?|[✓✔]", re.I)
 
 @dataclass
@@ -501,8 +512,9 @@ def find_options(root: Tag) -> list[Option]:
             return options
     return []
 
+# ---------------------------------------------------------------- question parsing
 EXAM_WORDS = r"post[\s-]?utme|jamb|utme|waec|neco|nabteb|gce"
-LABEL = re.compile(rf"^(?:question\s*\d+\s*)?(?:[\w&()]{{0,40}}[,|:–-]\s*)?({EXAM_WORDS})\s*((?:19|20)\d{{2}})$", re.I)
+LABEL = re.compile(rf"^(?:question\s*\d+\s*)?(?:[\w&()]{0,40}[,\|:–-]\s*)?({EXAM_WORDS})\s*((?:19|20)\d{2})$", re.I)
 DETAIL_PATH = re.compile(r"^/classroom/([a-z0-9-]+)/(\d+)/?$", re.I)
 CHROME_TEXT = re.compile(r"view(?:explanation|answer).*|explanation\s*&\s*discuss.*|report(?:an)?(?:error|question).*|share|bookmark", re.I)
 
@@ -731,7 +743,6 @@ def strip_noise(soup: BeautifulSoup) -> None:
                 node = node.parent
             el.decompose()
 
-# FIX 2: Added green class and SVG detection for correct option
 def find_answer(options: list[Option], block: Tag, marker) -> str | None:
     if marker is not None:
         context = node_text(marker.parent.parent or marker.parent)
@@ -763,7 +774,6 @@ def find_answer(options: list[Option], block: Tag, marker) -> str | None:
         ):
             marked.append(o.letter)
             continue
-        # FIX 2: Check row for green classes or SVG checkmark
         row = o.el.parent
         if row is not None and row is not block:
             row_classes = " ".join(row.get("class", []))
@@ -838,7 +848,6 @@ def parse_detail(html: str, url: str) -> tuple[Question, Tag | None]:
             if match := CORRECT_LETTER.search(raw_text):
                 letter = match.group(1).upper()
                 question.answer = letter if letter in question.options else None
-        # FIX 3: Strip "Correct Option X" from explanation
         cleaned_expl = re.sub(
             r"^\s*correct\s+(?:option|answer)\s*[:=\-]?\s*\(?[a-e]\)?\s*\n?",
             "", raw_text, flags=re.I).strip()
@@ -848,6 +857,7 @@ def parse_detail(html: str, url: str) -> tuple[Question, Tag | None]:
             question.images += [u for u in image_urls(nodes, url) if u not in question.images]
     return question, block
 
+# ---------------------------------------------------------------- images
 def process_image(data: bytes) -> tuple[bytes, str, str, int | None, int | None]:
     if b"<svg" in data[:500].lower():
         return data, "svg", "image/svg+xml", None, None
@@ -873,6 +883,7 @@ def process_image(data: bytes) -> tuple[bytes, str, str, int | None, int | None]
             result = data
         return result, ext, mime, image.width, image.height
 
+# ---------------------------------------------------------------- hashing
 def normalise(text: str) -> str:
     text = unicodedata.normalize("NFKC", text or "").casefold()
     return re.sub(r"\s+", " ", text).strip(" .:?…_")
@@ -880,6 +891,7 @@ def normalise(text: str) -> str:
 def sha(*parts: str) -> str:
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 
+# ---------------------------------------------------------------- pipeline
 class SelectorDrift(Exception):
     pass
 
@@ -902,7 +914,7 @@ class Archiver:
         self.answers_found = 0
         self.stop_reason: str | None = None
         self.started = now()
-    
+
     def seed(self) -> None:
         slugs = subject_slugs(self.http.get(ROOT).text)
         if not slugs:
@@ -922,7 +934,7 @@ class Archiver:
                 self.db.execute("UPDATE discovered_links SET priority=? WHERE url=?", (priority, url))
         log.info("%d subjects on site", len(slugs))
         self.db.commit()
-    
+
     def apply_resets(self) -> None:
         if self.cfg.refresh:
             self.db.execute("UPDATE discovered_links SET status='pending', attempts=0 WHERE link_type='year_page'")
@@ -933,7 +945,7 @@ class Archiver:
                 "UPDATE discovered_links SET status='pending', attempts=0 WHERE link_type='question_page' "
                 "AND url IN (SELECT source_url FROM questions WHERE correct_answer IS NULL)")
         self.db.commit()
-    
+
     def next_link(self):
         sql = ("SELECT * FROM discovered_links WHERE link_type IN ('year_page','question_page') AND "
                "(status='pending' OR (status='failed' AND attempts < ? AND processed_at < ?))")
@@ -943,12 +955,12 @@ class Archiver:
             args += self.cfg.subjects
         sql += " ORDER BY link_type='year_page', status='failed', priority, id LIMIT 1"
         return self.db.execute(sql, args).fetchone()
-    
+
     def mark(self, row_id: int, status: str, error: str | None = None, count: int = 1) -> None:
         self.db.execute(
             "UPDATE discovered_links SET status=?, last_error=?, attempts=attempts+?, processed_at=? WHERE id=?",
             (status, error, count, now(), row_id))
-    
+
     def upsert(self, q: Question, subject: str, year: int | None) -> int:
         old = self.db.execute("SELECT * FROM questions WHERE source_url=?", (q.url,)).fetchone()
         stamp = now()
@@ -981,7 +993,7 @@ class Archiver:
         self.db.execute(f"UPDATE questions SET {sets} WHERE id=?", (*new.values(), old["id"]))
         self.rehash(old["id"])
         return old["id"]
-    
+
     def rehash(self, qid: int) -> None:
         row = self.db.execute("SELECT * FROM questions WHERE id=?", (qid,)).fetchone()
         options = sorted(normalise(row[f"option_{c}"]) for c in "abcde" if row[f"option_{c}"])
@@ -991,13 +1003,13 @@ class Archiver:
         real_stem = stem.replace("[image]", "").strip()
         group = sha(content, *images) if (real_stem or images) else None
         self.db.execute("UPDATE questions SET content_hash=?, duplicate_group_hash=? WHERE id=?", (content, group, qid))
-    
+
     def link_duplicates(self) -> None:
         self.db.execute("UPDATE questions SET canonical_question_id = CASE WHEN duplicate_group_hash IS NULL THEN id "
                        "ELSE (SELECT MIN(x.id) FROM questions x WHERE x.duplicate_group_hash = "
                        "questions.duplicate_group_hash) END")
         self.db.commit()
-    
+
     def save_images(self, qid: int, q: Question) -> str | None:
         retry_error = None
         stored_keys: dict[str, str] = {}
@@ -1049,7 +1061,7 @@ class Archiver:
         self.db.execute(f"UPDATE questions SET {sets}, image_keys=? WHERE id=?", (*values, json.dumps(keys), qid))
         self.rehash(qid)
         return retry_error
-    
+
     def handle_listing(self, row) -> None:
         url, subject, year = row["url"], row["subject"], row["year"]
         page = int(parse_qs(urlsplit(url).query).get("page", ["1"])[0])
@@ -1076,7 +1088,7 @@ class Archiver:
             nxt = f"{ROOT}/{subject}?{urlencode({'exam_type': 'jamb', 'exam_year': year, 'page': page + 1})}"
             add_link(self.db, nxt, "year_page", url, subject, year, row["priority"])
         self.mark(row["id"], "done")
-    
+
     def handle_question(self, row) -> None:
         url, subject = row["url"], row["subject"]
         q, _ = parse_detail(self.http.get(url).text, url)
@@ -1097,7 +1109,7 @@ class Archiver:
             self.mark(row["id"], "failed", image_error)
         else:
             self.mark(row["id"], "done", None if stored else "no answer found")
-    
+
     def run(self, checkpoint) -> None:
         deadline = time.monotonic() + self.cfg.max_minutes * 60
         last_save = time.monotonic()
@@ -1155,12 +1167,13 @@ class Archiver:
                            "images_uploaded=?, errors=?, notes=? WHERE run_id=?",
                            (now(), self.pages, self.added, self.uploaded, self.errors, self.stop_reason, run_id))
             self.db.commit()
-    
+
     def remaining(self) -> int:
         return self.db.execute(
             "SELECT COUNT(*) FROM discovered_links WHERE link_type IN ('year_page','question_page') AND "
             "(status='pending' OR (status='failed' AND attempts < ?))", (self.cfg.max_attempts,)).fetchone()[0]
 
+# ---------------------------------------------------------------- diagnostic mode
 def skeleton(node: Tag, limit: int = 60) -> str:
     lines: list[str] = []
     def walk(el, depth):
@@ -1203,7 +1216,6 @@ def diagnostic(cfg: Config, fetcher) -> int:
                   f"max page: {listing.max_page}")
             for q in listing.questions[:2]:
                 show(q)
-            # FIX 4: Check options instead of text (listing pages don't show stems)
             if not listing.links or not listing.questions or not all(q.options for q in listing.questions):
                 ok = False
             soup = BeautifulSoup(html, "lxml")
@@ -1220,6 +1232,7 @@ def diagnostic(cfg: Config, fetcher) -> int:
     print("\nRESULT:", "looks good" if ok else "NEEDS TUNING (paste this log back for selector fixes)")
     return 0 if ok else 1
 
+# ---------------------------------------------------------------- main
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = Config()
