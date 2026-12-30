@@ -47,7 +47,7 @@ SITE = "myschool.ng"
 DB_FILE = Path("jamb.sqlite")
 DB_KEY = "db/jamb.sqlite.gz"      # gzipped to save storage and download quota
 STATE_KEY = "db/state.json"
-PARSER_VERSION = 2   # raising this re-fetches every saved question once
+PARSER_VERSION = 3   # raising this re-fetches every saved question once
 BROWSER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
                  "Chrome/120.0.0.0 Safari/537.36")
 NOT_SUBJECTS = {"jamb-syllabus", "jamb-brochure", "syllabus", "brochure", "video-lessons",
@@ -431,6 +431,8 @@ def clean_html(nodes, base_url: str) -> str:
                               "textarea", "select", "script"]):
         if tag.name != "script" or not str(tag.get("type", "")).startswith("math/tex"):
             tag.decompose()
+    for comment in soup.find_all(string=lambda t: isinstance(t, PreformattedString)):
+        comment.extract()
     for tag in soup.find_all(True):
         if tag.name in ("html", "body", "head"):
             continue
@@ -463,6 +465,8 @@ CORRECT_LETTER = re.compile(
 GREEN_CLASS = re.compile(r"^!?(?:bg-\[#DFFFEC\]|border-\[#0C5132\])$", re.I)
 BADGE_LETTER = re.compile(  # used with fullmatch: "Correct Option b", "Correct Answer: B"
     r"\s*[\(\[]?\s*correct\s+(?:option|answer)\s*(?:is\b)?\s*[\)\]]?\s*[:=-]?\s*\(?([A-E])\)?\s*[\)\]]?\.?\s*", re.I)
+LONE_LETTER = re.compile(r"\s*\(?([A-E])\)?\.?\s*", re.I)
+BOOK_HEADER = re.compile(r"(?:(?:this question is )?(?:based on|from)) the (?:novel|text|book)\b[^?]{0,100}", re.I)
 PAGE_TITLE = re.compile(r"past questions?|^myschool", re.I)
 # The site's own badge is a short stand-alone string; a comment saying "correct answer is b" is not.
 BADGE_STRING = re.compile(r"^\s*[\(\[]?\s*correct\s+(?:option|answer)\s*[\)\]]?\s*[:=-]?\s*(?:\(?[A-E]\)?)?\s*\.?\s*$", re.I)
@@ -833,8 +837,20 @@ def option_rows(options: list[Option]) -> list[tuple[str, Tag]]:
     return rows
 
 
-def badge_letter(soup: Tag) -> str | None:
+def split_badge_letter(string, rows) -> NavigableString | None:
+    """The lone 'b' that follows a 'Correct Option' string in a different element."""
+    if BADGE_LETTER.fullmatch(str(string)) or any(_inside(string.parent, row) for _, row in rows):
+        return None  # letter already present, or the next letter belongs to another option
+    for nxt in string.next_elements:
+        if isinstance(nxt, NavigableString) and not isinstance(nxt, PreformattedString) and nxt.strip():
+            return nxt if LONE_LETTER.fullmatch(str(nxt)) else None
+    return None
+
+
+def badge_letter(soup: Tag, rows) -> str | None:
     for string in soup.find_all(string=BADGE_STRING):
+        if letter := split_badge_letter(string, rows):
+            return LONE_LETTER.fullmatch(str(letter)).group(1).upper()
         for node in (string, string.parent, string.parent.parent):
             text = str(node) if isinstance(node, NavigableString) else node_text(node)
             if match := BADGE_LETTER.fullmatch(text.replace("\n", " ")):
@@ -854,7 +870,7 @@ def find_answer(options: list[Option], soup: Tag) -> str | None:
     if len(marked) != 1:
         marked = [letter for letter, row in rows if row.name == "svg" or row.find("svg") is not None]
     visual = marked[0] if len(marked) == 1 else None
-    badge = badge_letter(soup)
+    badge = badge_letter(soup, rows)
     if visual and badge and visual != badge:
         log.warning("Highlighted option %s disagrees with badge %s; leaving answer blank", visual, badge)
         return None
@@ -864,9 +880,11 @@ def find_answer(options: list[Option], soup: Tag) -> str | None:
     return inside[0] if len(inside) == 1 else None
 
 
-def strip_badges(soup: Tag) -> None:
+def strip_badges(soup: Tag, rows) -> None:
     """Remove 'Correct Option b' so it never becomes explanation or context text."""
     for string in soup.find_all(string=BADGE_STRING):
+        if string.parent is not None and (letter := split_badge_letter(string, rows)):
+            letter.extract()
         if string.parent is None or string.parent.name in ("html", "body", "main", "[document]"):
             string.extract()
             continue
@@ -882,29 +900,32 @@ def strip_badges(soup: Tag) -> None:
             string.extract()
 
 
-def text_above(block: Tag) -> list[str]:
-    """Lines shown above the question block (book title, instruction, passage)."""
+def is_header(node: Tag) -> bool:
+    """The small subject + exam-year row above a question."""
+    text = node_text(node)
+    return len(text) < 120 and any(LABEL.match(line.strip()) for line in text.split("\n"))
+
+
+def text_above(node: Tag) -> list[str]:
+    """Lines shown before the heading (book title, instruction, passage)."""
     lines: list[str] = []
-    node = block
     while node is not None and node.name not in ("main", "body", "html"):
         for sibling in node.previous_siblings:
-            if not isinstance(sibling, Tag) or sibling.name in ("script", "a"):
+            if not isinstance(sibling, Tag) or sibling.name in ("script", "a") or is_header(sibling):
                 continue
             linked = " ".join(node_text(a) for a in sibling.find_all("a"))
             text = node_text(sibling)
-            if len(text) < 80 and any(LABEL.match(line.strip()) for line in text.split("\n")):
-                continue  # the small "Biology / jamb 2026" header, not part of the question
             if text and len(linked) < len(text) * 0.6:  # skip link menus
                 lines = text.split("\n") + lines
         node = node.parent
     return lines
 
 
-def context_lines(lines: list[str], subject: str) -> str:
+def context_lines(lines: list[str], subject: str, keep_images: bool = False) -> str:
     name = subject.replace("-", " ")
     return "\n".join(
         line.strip() for line in lines
-        if line.strip() not in ("", "[image]") and line.strip().lower() != name
+        if line.strip() not in (("",) if keep_images else ("", "[image]")) and line.strip().lower() != name
         and not LABEL.match(line.strip()) and not CHROME_TEXT.fullmatch(line.strip())
         and not PAGE_TITLE.search(line) and not re.fullmatch(r"\s*(?:question\s*)?\d+[.):]?\s*", line, re.I))
 
@@ -964,21 +985,34 @@ def parse_detail(html: str, url: str) -> tuple[Question, Tag | None]:
     option_texts(question, options, url)
     if question.answer not in question.options:
         question.answer = None
-    strip_badges(soup)
+    strip_badges(soup, option_rows(options))
 
     above_options, question.number = split_stem(block, options)
     stem = above_options.find("h1")
     if stem is not None:
-        text = node_text(stem)
-        if LABEL.match(text) or PAGE_TITLE.search(text) or text.lower() == subject.replace("-", " "):
-            text = ""  # a page title, not a question
-        stem.extract()
-        diagrams = above_options.find_all("img")
-        pictures = image_urls([stem, above_options], url)
+        # The site writes <h1><p>...</p></h1>; lxml closes the h1 early, leaving the text after it.
+        parts = [stem, *stem.next_siblings]
+        tags = [n for n in parts if isinstance(n, Tag)]
+        lines = []
+        for node in parts:
+            if isinstance(node, Tag):
+                lines += node_text(node).split("\n")
+            elif not isinstance(node, PreformattedString):
+                lines.append(str(node))
+        lines = context_lines(lines, subject, keep_images=True).split("\n")
+        context = context_lines(text_above(stem), subject).split("\n")
+        if len(lines) > 1 and BOOK_HEADER.fullmatch(lines[0]):
+            context.append(lines.pop(0))
+        text = "\n".join(line for line in lines if line)
+        if not text.replace("[image]", "").strip():
+            text = ""  # picture-only question
+        if BOOK_HEADER.fullmatch(text):
+            text, tags = "", []  # only a book title: the real question is missing
+        pictures = image_urls(tags, url)
         question.text = text
-        question.context = context_lines(text_above(block) + node_text(above_options).split("\n"), subject)
+        question.context = "\n".join(line for line in context if line)
         if text or pictures:
-            question.html = clean_html([*stem.contents, *diagrams], url)
+            question.html = clean_html(parts if tags else [], url)
             question.images += [u for u in pictures if u not in question.images]
 
     nodes = find_explanation(soup)
@@ -986,7 +1020,7 @@ def parse_detail(html: str, url: str) -> tuple[Question, Tag | None]:
         text = BOILERPLATE.sub("", "\n".join(node_text(n) for n in nodes))
         text = re.sub(r"\n{2,}", "\n", text).strip(" :\n")
         text = re.sub(r"^(?:detailed )?(?:explanation|solution)\s*:?\s*\n?", "", text, flags=re.I).strip()
-        if text:
+        if text and not LONE_LETTER.fullmatch(text):
             question.explanation = text
             question.explanation_html = BOILERPLATE.sub("", clean_html(nodes, url))
             question.images += [u for u in image_urls(nodes, url) if u not in question.images]
@@ -1330,7 +1364,8 @@ def skeleton(node: Tag, limit: int = 60) -> str:
     def walk(el, depth):
         if len(lines) >= limit:
             return
-        own = " ".join(s.strip() for s in el.find_all(string=True, recursive=False) if s.strip())[:25]
+        own = " ".join(s.strip() for s in el.find_all(string=True, recursive=False)
+                       if s.strip() and not isinstance(s, PreformattedString))[:25]
         classes = ".".join(el.get("class", []))
         lines.append(f"{'  ' * depth}<{el.name}{'.' + classes if classes else ''}> {own}")
         for child in el.find_all(True, recursive=False):
@@ -1378,8 +1413,11 @@ def diagnostic(cfg: Config, fetcher) -> int:
                 continue
             detail = listing.links[0]
         print(f"----- question page {detail}")
-        q, block = parse_detail(fetcher.get(detail).text, detail)
+        page = fetcher.get(detail).text
+        q, block = parse_detail(page, detail)
         show(q)
+        if badge := BeautifulSoup(page, "lxml").find(string=BADGE_STRING):
+            print("--- outline around the answer badge\n" + skeleton(badge.parent.parent, 20))
         ok &= bool(q.options and q.answer and has_stem(q))
         if block is not None:
             print("--- outline around the options\n" + skeleton(block.parent or block))
