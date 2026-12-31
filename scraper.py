@@ -47,7 +47,7 @@ SITE = "myschool.ng"
 DB_FILE = Path("jamb.sqlite")
 DB_KEY = "db/jamb.sqlite.gz"      # gzipped to save storage and download quota
 STATE_KEY = "db/state.json"
-PARSER_VERSION = 3   # raising this re-fetches every saved question once
+PARSER_VERSION = 4   # raising this re-fetches every saved question once
 BROWSER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
                  "Chrome/120.0.0.0 Safari/537.36")
 NOT_SUBJECTS = {"jamb-syllabus", "jamb-brochure", "syllabus", "brochure", "video-lessons",
@@ -478,6 +478,37 @@ class Option:
     letter: str
     text: str
     el: Tag | None = None
+    printed: str = ""  # the label the site shows, which is sometimes mistyped
+
+    def __post_init__(self):
+        self.printed = self.printed or self.letter
+
+
+def _is_text(node) -> bool:
+    return isinstance(node, NavigableString) and not isinstance(node, PreformattedString) and bool(node.strip())
+
+
+def _row_options(root: Tag) -> list[Option]:
+    """Real option rows: a lone letter, then the content, in one container with no loose text.
+    Letters are given by position, so a mistyped label (A, A, C, D) does not matter."""
+    found = []
+    for el in root.find_all(["span", "div", "strong", "b", "p"]):
+        match, box = LONE_LETTER.fullmatch(node_text(el)), el.parent
+        if not match or box is None:
+            continue
+        children = box.find_all(True, recursive=False)
+        if len(children) < 2 or children[0] is not el or any(_is_text(c) for c in box.children):
+            continue  # a letter inside a sentence is not a marker
+        rest = [c for c in children[1:] if c.name != "svg"]
+        if not rest:
+            continue
+        text = _option_text(" ".join(node_text(c) for c in rest))
+        if not text and any(c.name == "img" or c.find("img") for c in rest):
+            text = "[image]"
+        found.append((match.group(1).upper(), text, box))  # empty rows keep their position
+    if not 2 <= len(found) <= 5 or 2 * sum(f[0] == l for l, f in zip(LETTERS, found)) < len(found):
+        return []  # most labels should still agree with their position
+    return [Option(l, text, box, printed) for l, (printed, text, box) in zip(LETTERS, found) if text]
 
 
 def _option_text(raw: str) -> str:
@@ -554,6 +585,9 @@ def _bare_options(root: Tag) -> list[Option]:
             node = node.parent
         if node is None or node is root:
             continue
+        first = next((t for t in node.find_all(string=True) if _is_text(t)), None)
+        if first is None or not _inside(first, el):
+            continue  # "the part labelled <b>a</b>" is part of a sentence
         text = _option_text(node_text(node)[1:].lstrip(".) \n"))
         if text:
             found.append(Option(want, text, node))
@@ -574,7 +608,7 @@ def _line_options(root: Tag) -> list[Option]:
 
 
 def find_options(root: Tag) -> list[Option]:
-    for strategy in (_punct_options, _list_options, _bare_options, _line_options):
+    for strategy in (_row_options, _punct_options, _list_options, _bare_options, _line_options):
         options = strategy(root)
         if len(options) >= 2:
             return options
@@ -602,6 +636,7 @@ class Question:
     explanation: str = ""
     explanation_html: str = ""
     images: list[str] = field(default_factory=list)
+    labels: str = ""  # the site's own option labels, e.g. "AACD"
 
 
 def find_label(root: Tag):
@@ -705,6 +740,7 @@ def split_stem(card: Tag, options: list[Option]) -> tuple[Tag, int | None]:
 def option_texts(question: Question, options: list[Option], base_url: str) -> None:
     """Set options; a picture option keeps the link to its own image."""
     question.options = {}
+    question.labels = "".join(o.printed for o in options)
     for o in options:
         pictures = image_urls([o.el], base_url) if o.el is not None else []
         tags = " ".join(f"[image: {u}]" for u in pictures)
@@ -871,6 +907,12 @@ def find_answer(options: list[Option], soup: Tag) -> str | None:
         marked = [letter for letter, row in rows if row.name == "svg" or row.find("svg") is not None]
     visual = marked[0] if len(marked) == 1 else None
     badge = badge_letter(soup, rows)
+    if badge:
+        hits = [o.letter for o in options if o.printed == badge]
+        if len(hits) != 1 and visual and hits and visual not in hits:
+            log.warning("Highlighted option %s disagrees with badge; leaving answer blank", visual)
+            return None
+        badge = hits[0] if len(hits) == 1 else None  # two rows share the label: it cannot decide
     if visual and badge and visual != badge:
         log.warning("Highlighted option %s disagrees with badge %s; leaving answer blank", visual, badge)
         return None
@@ -1380,13 +1422,14 @@ def show(q: Question) -> None:
     short = lambda s: (s or "")[:60].replace("\n", " ")
     print(json.dumps({"url": q.url, "exam": q.exam, "year": q.year, "number": q.number,
                       "text": short(q.text), "context": short(q.context), "options": {k: short(v) for k, v in q.options.items()},
-                      "answer": q.answer, "explanation": short(q.explanation),
+                      "site_labels": q.labels, "answer": q.answer, "explanation": short(q.explanation),
                       "images": [u[:100] for u in q.images]}, indent=2, ensure_ascii=False))
 
 
 def diagnostic(cfg: Config, fetcher) -> int:
     default = [f"{ROOT}/biology?exam_type=jamb&exam_year=1978",
-               f"{ROOT}/english-language?exam_type=jamb&exam_year=2010"]
+               f"{ROOT}/english-language?exam_type=jamb&exam_year=2010",
+               f"{ROOT}/biology/78232", f"{ROOT}/biology/55933", f"{ROOT}/biology/47471"]
     targets = [u.strip() for u in os.getenv("DIAGNOSTIC_URLS", "").split(",") if u.strip()] or default
     fetcher.load_robots()
     ok = True
@@ -1418,9 +1461,17 @@ def diagnostic(cfg: Config, fetcher) -> int:
         show(q)
         if badge := BeautifulSoup(page, "lxml").find(string=BADGE_STRING):
             print("--- outline around the answer badge\n" + skeleton(badge.parent.parent, 20))
-        ok &= bool(q.options and q.answer and has_stem(q))
+        shared = len(set(q.labels)) < len(q.labels)
+        if shared and not q.answer:
+            print("note: two options share a label and the page does not show which is right; answer left blank")
+        passed = bool(len(q.options) >= 4 and (q.answer or shared) and has_stem(q))
+        print("page check:", "ok" if passed else "FAILED")
+        ok &= passed
         if block is not None:
             print("--- outline around the options\n" + skeleton(block.parent or block))
+        elif not passed:
+            soup = BeautifulSoup(page, "lxml")
+            print("--- outline of question page\n" + skeleton(soup.find("main") or soup.body or soup, 90))
     print("\nRESULT:", "looks good" if ok else "NEEDS TUNING (paste this log back for selector fixes)")
     return 0 if ok else 1
 
